@@ -156,6 +156,19 @@ def enumerate_windows(asset: Dict[str, Any], required_duration: float, step: flo
                 break
         if not semantic_evidence and asset.get("semantic_scope") == "full_asset" and asset.get("semantic_verified") is True:
             semantic_evidence = {"source": "verified_full_asset"}
+        asset_w = asset.get("width")
+        asset_h = asset.get("height")
+        asset_orientation = asset.get("orientation") or local_feats.get("orientation")
+        asset_aspect = asset.get("aspect_ratio") or local_feats.get("aspect_ratio")
+        if not asset_orientation and asset_w and asset_h:
+            from scripts.material_index import classify_orientation, compute_aspect_ratio
+            asset_orientation = classify_orientation(asset_w, asset_h)
+            asset_aspect = compute_aspect_ratio(asset_w, asset_h)
+        if asset_orientation:
+            local_feats["orientation"] = asset_orientation
+        if asset_aspect is not None:
+            local_feats["aspect_ratio"] = asset_aspect
+
         windows.append({
             "candidate_id": cand_id,
             "duration_seconds": required_duration,
@@ -165,6 +178,11 @@ def enumerate_windows(asset: Dict[str, Any], required_duration: float, step: flo
             "asset_id": asset.get("asset_id"),
             "path": asset.get("path"),
             "source_fingerprint": asset.get("source_fingerprint", ""),
+            "source_origin": asset.get("source_origin", "local"),
+            "width": asset_w,
+            "height": asset_h,
+            "aspect_ratio": asset_aspect,
+            "orientation": asset_orientation or "unknown",
             "in_sec": round(cur_in, 4),
             "out_sec": round(cur_out, 4),
             "features": local_feats,
@@ -176,19 +194,31 @@ def enumerate_windows(asset: Dict[str, Any], required_duration: float, step: flo
     return windows
 
 
+def _norm_tokens(value: Any) -> List[str]:
+    if isinstance(value, str) and value.strip():
+        return [value.strip().lower()]
+    if isinstance(value, (list, tuple, set)):
+        return [str(x).strip().lower() for x in value if isinstance(x, str) and x.strip()]
+    return []
+
+
 def score_candidate(target: Dict[str, Any], candidate: Dict[str, Any], weights: Optional[Dict[str, float]] = None, preset: str = "default") -> float:
-    """根据目标镜头的能量、动向、景别与场景语义，对候选素材进行动态打分。支持 travelogue 模式。"""
+    """根据目标镜头的能量、动向、景别、画面方向、视觉标签与场景语义，对候选素材进行动态打分。"""
     cand_feats = candidate.get("features", {})
     cand_motion = float(cand_feats.get("motion_intensity", 0.3))
     cand_dir = cand_feats.get("motion_direction") or cand_feats.get("dominant_direction") or "static"
     cand_bright = float(cand_feats.get("brightness", 0.5))
     cand_scene = cand_feats.get("dominant_scene", "scenic_neutral")
     cand_tags = cand_feats.get("scene_tags", [cand_scene])
+    cand_orientation = str(candidate.get("orientation") or cand_feats.get("orientation") or "unknown").lower()
+    cand_aspect = candidate.get("aspect_ratio") if candidate.get("aspect_ratio") is not None else cand_feats.get("aspect_ratio")
 
     target_energy = float(target.get("target_energy", 0.5))
     target_role = target.get("role", "ambient")
     target_dir = target.get("target_direction")
     target_scene = target.get("target_scene") or target.get("scene")
+    target_orientation = str(target.get("target_orientation") or target.get("orientation") or "").strip().lower()
+    target_aspect = target.get("target_aspect_ratio")
 
     reasons = ["duration_match"]
 
@@ -216,11 +246,120 @@ def score_candidate(target: Dict[str, Any], candidate: Dict[str, Any], weights: 
     else:
         role_score = 0.8
 
-    # 权重配置：针对 travelogue 风光打卡模式降低动作能量权重，大幅提高场景契合度与画风连贯度
-    if preset == "travelogue":
-        final_score = scene_score * 0.50 + role_score * 0.20 + dir_score * 0.15 + energy_score * 0.15
+    # 5. 画面方向与宽高比匹配分（仅当目标与候选均具备有效方向时生效）
+    orientation_score: Optional[float] = None
+    if target_orientation and target_orientation not in ("any", "unknown") and cand_orientation not in ("", "unknown"):
+        if target_orientation == cand_orientation:
+            orientation_score = 1.0
+            if target_aspect and cand_aspect:
+                try:
+                    ar_diff = abs(float(target_aspect) - float(cand_aspect)) / max(float(target_aspect), 0.1)
+                    orientation_score = max(0.75, round(1.0 - ar_diff * 0.5, 3))
+                except (TypeError, ValueError):
+                    pass
+            reasons.append("orientation_match")
+        elif "square" in (target_orientation, cand_orientation):
+            orientation_score = 0.65
+        else:
+            orientation_score = 0.20
+            reasons.append("orientation_mismatch")
+
+    # 6. 主体 / 动作 / 景别 / 视觉标签匹配分（仅当目标显式声明时生效）
+    semantic_subscores: List[float] = []
+    target_subject = str(target.get("subject") or "").strip().lower()
+    if target_subject and target_subject not in ("any", "unknown"):
+        cand_subjects = _norm_tokens(cand_feats.get("subject"))
+        if cand_subjects:
+            if target_subject in cand_subjects or (target_subject == "scenery_empty" and "environment" in cand_subjects):
+                semantic_subscores.append(1.0)
+                reasons.append("subject_match")
+            else:
+                semantic_subscores.append(0.2)
+
+    target_action = str(target.get("action") or "").strip().lower()
+    if target_action and target_action not in ("any", "unknown", "none", "static"):
+        cand_actions = (
+            _norm_tokens(cand_feats.get("action"))
+            + _norm_tokens(cand_feats.get("actions"))
+            + _norm_tokens(cand_feats.get("action_tags"))
+        )
+        if cand_actions:
+            if target_action in cand_actions:
+                semantic_subscores.append(1.0)
+                reasons.append("action_match")
+            else:
+                semantic_subscores.append(0.2)
+
+    target_framing = str(target.get("framing") or "").strip().lower()
+    if target_framing and target_framing not in ("any", "unknown"):
+        cand_framings = _norm_tokens(cand_feats.get("framing")) + _norm_tokens(cand_feats.get("scale_type"))
+        if cand_framings:
+            if target_framing in cand_framings:
+                semantic_subscores.append(1.0)
+                reasons.append("framing_match")
+            else:
+                semantic_subscores.append(0.45)
+
+    target_vtags = set(_norm_tokens(target.get("visual_tags")))
+    if target_vtags:
+        cand_vtags = set(
+            _norm_tokens(cand_feats.get("visual_tags"))
+            + _norm_tokens(cand_tags)
+            + _norm_tokens(cand_scene)
+        )
+        if cand_vtags:
+            overlap = len(target_vtags & cand_vtags) / float(len(target_vtags))
+            semantic_subscores.append(round(0.25 + 0.75 * overlap, 3))
+            if overlap > 0:
+                reasons.append("visual_tag_match")
+
+    semantic_tag_score: Optional[float] = (
+        sum(semantic_subscores) / len(semantic_subscores) if semantic_subscores else None
+    )
+
+    # 权重配置：显式传入 weights 时按自定义权重归一计算；否则按预设与扩展维度平滑融合
+    if isinstance(weights, dict) and weights:
+        dim_values = {
+            "energy": energy_score,
+            "direction": dir_score,
+            "scene": scene_score,
+            "role": role_score,
+            "orientation": orientation_score if orientation_score is not None else 0.8,
+            "tags": semantic_tag_score if semantic_tag_score is not None else 0.8,
+            "motif": scene_score,
+            "action": semantic_tag_score if semantic_tag_score is not None else role_score,
+            "scale": role_score,
+            "color": 1.0 - abs(0.5 - cand_bright),
+        }
+        total_w = 0.0
+        weighted_sum = 0.0
+        for k, w in weights.items():
+            if k in dim_values and isinstance(w, (int, float)) and w > 0:
+                weighted_sum += dim_values[k] * float(w)
+                total_w += float(w)
+        final_score = (weighted_sum / total_w) if total_w > 0 else (energy_score * 0.45 + dir_score * 0.3 + role_score * 0.25)
     else:
-        final_score = energy_score * 0.45 + dir_score * 0.3 + role_score * 0.25
+        if preset == "travelogue":
+            base_score = scene_score * 0.50 + role_score * 0.20 + dir_score * 0.15 + energy_score * 0.15
+        else:
+            base_score = energy_score * 0.45 + dir_score * 0.3 + role_score * 0.25
+
+        extra_weight = 0.0
+        extra_sum = 0.0
+        if preset != "travelogue" and target_scene:
+            extra_weight += 0.22
+            extra_sum += scene_score * 0.22
+        if orientation_score is not None:
+            extra_weight += 0.20
+            extra_sum += orientation_score * 0.20
+        if semantic_tag_score is not None:
+            extra_weight += 0.20
+            extra_sum += semantic_tag_score * 0.20
+
+        if extra_weight > 0:
+            final_score = base_score * (1.0 - extra_weight) + extra_sum
+        else:
+            final_score = base_score
 
     if energy_score > 0.7:
         reasons.append("energy_match")
@@ -287,9 +426,22 @@ def propose(
 
     slots_output = []
     assets = index.get("assets", [])
+    ref_size = events.get("size")
+    default_orientation = None
+    default_aspect = None
+    if isinstance(ref_size, (list, tuple)) and len(ref_size) >= 2:
+        from scripts.material_index import classify_orientation, compute_aspect_ratio
+        default_orientation = classify_orientation(ref_size[0], ref_size[1])
+        default_aspect = compute_aspect_ratio(ref_size[0], ref_size[1])
+
     for i, shot in enumerate(shots):
         dur_sec = (shot.get("end", 30) - shot.get("start", 0)) / fps
         contract = contracts[i] if contracts else None
+        shot_target = dict(shot)
+        if default_orientation and default_orientation != "unknown" and not shot_target.get("target_orientation"):
+            shot_target["target_orientation"] = default_orientation
+        if default_aspect is not None and not shot_target.get("target_aspect_ratio"):
+            shot_target["target_aspect_ratio"] = default_aspect
         candidates = []
         for asset in assets:
             for window in enumerate_windows(asset, dur_sec):
@@ -303,7 +455,7 @@ def propose(
                         continue
                     window["contract_status"] = ev["status"]
                     window["contract_score"] = ev["score"]
-                base = score_candidate(shot, window)
+                base = score_candidate(shot_target, window)
                 window["score"] = (
                     round(base * 0.45 + window["contract_score"] * 0.55, 3)
                     if contract else base

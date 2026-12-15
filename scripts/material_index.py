@@ -10,6 +10,41 @@ from typing import Any, Dict, List, Optional
 
 CURRENT_SCHEMA_VERSION = 1
 SUPPORTED_EXTENSIONS = {".mp4", ".mov", ".mkv", ".avi", ".webm"}
+_PRESERVED_FEATURE_FIELDS = (
+    "subject", "action", "actions", "action_tags",
+    "camera_motion", "dominant_scene", "scene_tags",
+    "start_pose", "end_pose", "subject_position",
+    "visual_tags", "framing", "motion_type",
+)
+
+
+def classify_orientation(width: Optional[int], height: Optional[int]) -> str:
+    """根据宽高判定画面方向：landscape / portrait / square / unknown。"""
+    try:
+        w = int(width) if width is not None else 0
+        h = int(height) if height is not None else 0
+    except (TypeError, ValueError):
+        return "unknown"
+    if w <= 0 or h <= 0:
+        return "unknown"
+    ratio = w / float(h)
+    if ratio > 1.05:
+        return "landscape"
+    if ratio < 0.95:
+        return "portrait"
+    return "square"
+
+
+def compute_aspect_ratio(width: Optional[int], height: Optional[int]) -> Optional[float]:
+    """计算宽高比（保留 4 位小数）；无效尺寸返回 None。"""
+    try:
+        w = int(width) if width is not None else 0
+        h = int(height) if height is not None else 0
+    except (TypeError, ValueError):
+        return None
+    if w <= 0 or h <= 0:
+        return None
+    return round(w / float(h), 4)
 
 
 def compute_source_fingerprint(path: str) -> str:
@@ -182,6 +217,99 @@ def extract_features(frames: List[Dict[str, Any]]) -> Dict[str, Any]:
     }
 
 
+def _save_index_atomic(doc: Dict[str, Any], index_path: str) -> None:
+    """先写临时文件再原子替换，防止中途中断破坏既有索引与人工语义标注。"""
+    out_p = Path(index_path)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    tmp_p = out_p.with_name(out_p.name + ".tmp")
+    with open(tmp_p, "w", encoding="utf-8") as f:
+        json.dump(doc, f, indent=2, ensure_ascii=False)
+    os.replace(tmp_p, out_p)
+
+
+def index_single_asset(
+    path: str,
+    source_origin: str = "local",
+    sourcing_meta: Optional[Dict[str, Any]] = None,
+    semantic_annotations: Optional[Dict[str, Any]] = None,
+    prior: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """探测、采样并构建单个素材的标准化索引条目，支持来源 provenance 与语义标注。"""
+    info = probe_asset(path)
+    frames = sample_asset(path) if info.get("valid") else []
+    feats = extract_features(frames)
+    sf = compute_source_fingerprint(path)
+    width = info.get("width")
+    height = info.get("height")
+    aspect_ratio = compute_aspect_ratio(width, height)
+    orientation = classify_orientation(width, height)
+
+    asset_entry: Dict[str, Any] = {
+        "asset_id": hashlib.md5(path.encode("utf-8")).hexdigest()[:12],
+        "path": path,
+        "source_fingerprint": sf,
+        "source_origin": source_origin,
+        "valid": info.get("valid", False),
+        "width": width,
+        "height": height,
+        "aspect_ratio": aspect_ratio,
+        "orientation": orientation,
+        "duration_seconds": info.get("duration_seconds", 0.0),
+        "fps_str": info.get("fps_str", "unknown"),
+        "codec": info.get("codec", "unknown"),
+        "sampled_frames": frames,
+        "semantic_segments": [],
+        "semantic_scope": "unknown",
+        "semantic_verified": False,
+        "features": {
+            "motion_direction": feats.get("dominant_direction", "unknown"),
+            "motion_intensity": feats.get("motion_intensity", 0.0),
+            "brightness": feats.get("brightness", 0.5),
+            "energy_curve": feats.get("energy_curve", []),
+            "scale_type": "medium",
+            "orientation": orientation,
+            "aspect_ratio": aspect_ratio,
+            "needs_review": feats.get("needs_review", False),
+        },
+        "quality_flags": [] if info.get("valid") else [info.get("error", "invalid")],
+    }
+    if sourcing_meta:
+        asset_entry["sourcing"] = dict(sourcing_meta)
+
+    if (
+        sf and isinstance(prior, dict)
+        and prior.get("source_fingerprint") == sf
+        and prior.get("valid") is True
+        and asset_entry["valid"]
+    ):
+        for field in ("semantic_segments", "semantic_scope", "semantic_verified", "transition_anchors"):
+            if field in prior:
+                asset_entry[field] = prior[field]
+        if "sourcing" in prior and "sourcing" not in asset_entry:
+            asset_entry["sourcing"] = prior["sourcing"]
+        if "source_origin" in prior and source_origin == "local":
+            asset_entry["source_origin"] = prior["source_origin"]
+        prior_feats = prior.get("features")
+        if isinstance(prior_feats, dict):
+            for field in _PRESERVED_FEATURE_FIELDS:
+                if field in prior_feats:
+                    asset_entry["features"][field] = prior_feats[field]
+
+    if isinstance(semantic_annotations, dict):
+        if isinstance(semantic_annotations.get("features"), dict):
+            for k, v in semantic_annotations["features"].items():
+                if v is not None:
+                    asset_entry["features"][k] = v
+        if isinstance(semantic_annotations.get("semantic_segments"), list):
+            asset_entry["semantic_segments"] = list(semantic_annotations["semantic_segments"])
+        if "semantic_scope" in semantic_annotations:
+            asset_entry["semantic_scope"] = semantic_annotations["semantic_scope"]
+        if "semantic_verified" in semantic_annotations:
+            asset_entry["semantic_verified"] = bool(semantic_annotations["semantic_verified"])
+
+    return asset_entry
+
+
 def build_index(media_roots: List[str], index_path: str, events: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """构建素材库全局特征索引并持久化，记录 source_fingerprint 防篡改。"""
     # 在同一素材指纹下保留人工审核/AI 生成的语义标注。
@@ -196,70 +324,60 @@ def build_index(media_roots: List[str], index_path: str, events: Optional[Dict[s
             }
     except (OSError, ValueError, TypeError, AttributeError):
         pass
+
     assets = []
+    seen_paths = set()
     for root in media_roots:
         paths = discover_assets(root)
         for p in paths:
-            info = probe_asset(p)
-            frames = sample_asset(p) if info.get("valid") else []
-            feats = extract_features(frames)
-            sf = compute_source_fingerprint(p)
-            asset_entry = {
-                "asset_id": hashlib.md5(p.encode("utf-8")).hexdigest()[:12],
-                "path": p,
-                "source_fingerprint": sf,
-                "valid": info.get("valid", False),
-                "duration_seconds": info.get("duration_seconds", 0.0),
-                "fps_str": info.get("fps_str", "unknown"),
-                "codec": info.get("codec", "unknown"),
-                "sampled_frames": frames,
-                "semantic_segments": [],
-                "semantic_scope": "unknown",
-                "semantic_verified": False,
-                "features": {
-                    "motion_direction": feats.get("dominant_direction", "unknown"),
-                    "motion_intensity": feats.get("motion_intensity", 0.0),
-                    "brightness": feats.get("brightness", 0.5),
-                    "energy_curve": feats.get("energy_curve", []),
-                    "scale_type": "medium",
-                    "needs_review": feats.get("needs_review", False)
-                },
-                "quality_flags": [] if info.get("valid") else [info.get("error", "invalid")]
-            }
-            prior = previous_assets.get(p)
-            if (
-                sf and isinstance(prior, dict)
-                and prior.get("source_fingerprint") == sf
-                and prior.get("valid") is True
-                and asset_entry["valid"]
-            ):
-                for field in ("semantic_segments", "semantic_scope", "semantic_verified"):
-                    if field in prior:
-                        asset_entry[field] = prior[field]
-                prior_feats = prior.get("features")
-                if isinstance(prior_feats, dict):
-                    for field in (
-                        "subject", "action", "actions", "action_tags",
-                        "camera_motion", "dominant_scene", "scene_tags",
-                        "start_pose", "end_pose", "subject_position"
-                    ):
-                        if field in prior_feats:
-                            asset_entry["features"][field] = prior_feats[field]
+            if p in seen_paths:
+                continue
+            seen_paths.add(p)
+            asset_entry = index_single_asset(p, prior=previous_assets.get(p))
             assets.append(asset_entry)
 
     doc = {
         "schema_version": CURRENT_SCHEMA_VERSION,
         "assets": assets
     }
-    
-    out_p = Path(index_path)
-    out_p.parent.mkdir(parents=True, exist_ok=True)
-    # 先写临时文件再原子替换：中途中断不会留下半截 JSON 而丢掉人工语义标注
-    tmp_p = out_p.with_name(out_p.name + ".tmp")
-    with open(tmp_p, "w", encoding="utf-8") as f:
-        json.dump(doc, f, indent=2, ensure_ascii=False)
-    os.replace(tmp_p, out_p)
+    _save_index_atomic(doc, index_path)
+    return doc
 
+
+def merge_assets_into_index(
+    index: Dict[str, Any],
+    new_assets: List[Dict[str, Any]],
+    index_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """将新获取/新索引的素材无损合并进现有素材索引（按路径去重更新），可选原子落盘。"""
+    existing = list(index.get("assets", [])) if isinstance(index, dict) else []
+    by_path: Dict[str, int] = {}
+    merged: List[Dict[str, Any]] = []
+    for item in existing:
+        if not isinstance(item, dict):
+            continue
+        p = item.get("path")
+        if p:
+            by_path[p] = len(merged)
+        merged.append(dict(item))
+
+    for item in new_assets:
+        if not isinstance(item, dict):
+            continue
+        p = item.get("path")
+        if p and p in by_path:
+            merged[by_path[p]] = dict(item)
+        else:
+            if p:
+                by_path[p] = len(merged)
+            merged.append(dict(item))
+
+    doc = {
+        "schema_version": index.get("schema_version", CURRENT_SCHEMA_VERSION) if isinstance(index, dict) else CURRENT_SCHEMA_VERSION,
+        "assets": merged,
+    }
+    if index_path:
+        _save_index_atomic(doc, index_path)
     return doc
 
 

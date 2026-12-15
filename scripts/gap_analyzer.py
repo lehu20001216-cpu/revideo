@@ -132,6 +132,15 @@ def evaluate_contract_match(
         scores["scene"] = 0.0
         mismatches.append("场景类型不符")
 
+    # 若契约 visual_style 明确要求画面方向，且素材具备已知方向，则执行方向校验
+    req_orientation = ""
+    if isinstance(contract.visual_style, dict):
+        req_orientation = str(contract.visual_style.get("orientation") or "").strip().lower()
+    if req_orientation and req_orientation not in ("any", "unknown"):
+        asset_orientation = str(asset.get("orientation") or feats.get("orientation") or "").strip().lower()
+        if asset_orientation and asset_orientation != "unknown" and asset_orientation != req_orientation:
+            mismatches.append("画面方向不符")
+
     score = round(
         scores["subject"] * 0.35
         + scores["action"] * 0.35
@@ -249,6 +258,177 @@ def analyze_material_gaps(
         "review_required": review_required,
         "matched_shots": matched_shots,
         "threshold": threshold,
+    }
+
+
+def analyze_reference_coverage(
+    events: Dict[str, Any],
+    index: Dict[str, Any],
+    contracts: Optional[List[Any]] = None,
+    contract_threshold: float = 0.60,
+    min_match_score: float = 0.55,
+    preset: str = "default",
+) -> Dict[str, Any]:
+    """统一参考片素材覆盖率与缺口分析（同时支持契约模式与无契约启发式匹配模式）。
+
+    - 存在 contracts 时：沿用严格三态契约门禁 analyze_material_gaps，并补充对应 shot 元数据。
+    - 不存在 contracts 时：按时长、方向、场景/能量/标签匹配分评估本地素材池是否满足每个镜头需求。
+    """
+    if not math.isfinite(min_match_score) or not 0.0 <= min_match_score <= 1.0:
+        raise ValueError("min_match_score 必须在 [0, 1] 范围内且有限")
+
+    shots = events.get("shots", [])
+    if not isinstance(shots, list) or not shots:
+        raise ValueError("events 必须包含非空的 shots 列表")
+
+    raw_contracts = contracts if contracts is not None else events.get("contracts")
+    if raw_contracts:
+        parsed = [
+            c if isinstance(c, ShotContract) else ShotContract.from_dict(c)
+            for c in raw_contracts
+        ]
+        report = analyze_material_gaps(parsed, index, threshold=contract_threshold)
+        shot_by_id = {s.get("id"): s for s in shots if isinstance(s, dict)}
+        for bucket in ("gaps", "review_required", "matched_shots"):
+            for item in report.get(bucket, []):
+                sid = item.get("shot_id")
+                if sid in shot_by_id:
+                    item["shot"] = shot_by_id[sid]
+        report["mode"] = "contract"
+        report["min_match_score"] = min_match_score
+        return report
+
+    from fractions import Fraction
+    from scripts.material_index import classify_orientation, compute_aspect_ratio
+    from scripts.smart_match import enumerate_windows, score_candidate
+
+    raw_fps = events.get("fps_str") or events.get("fps") or 30.0
+    try:
+        fps = float(Fraction(str(raw_fps)))
+        if fps <= 0:
+            fps = 30.0
+    except Exception:
+        fps = 30.0
+
+    ref_size = events.get("size")
+    default_orientation = (
+        classify_orientation(ref_size[0], ref_size[1])
+        if isinstance(ref_size, (list, tuple)) and len(ref_size) >= 2
+        else "unknown"
+    )
+    default_aspect = (
+        compute_aspect_ratio(ref_size[0], ref_size[1])
+        if isinstance(ref_size, (list, tuple)) and len(ref_size) >= 2
+        else None
+    )
+
+    raw_assets = index.get("assets", []) if isinstance(index, dict) else []
+    if not isinstance(raw_assets, list):
+        raise ValueError("素材索引 assets 必须为数组")
+    valid_assets = [a for a in raw_assets if isinstance(a, dict) and a.get("valid") is True]
+
+    gaps: List[Dict[str, Any]] = []
+    matched_shots: List[Dict[str, Any]] = []
+
+    for shot in shots:
+        sid = shot.get("id")
+        start = int(shot.get("start", 0))
+        end = int(shot.get("end", 0))
+        dur_sec = max(0.0, (end - start) / fps)
+
+        target = dict(shot)
+        if default_orientation != "unknown" and not target.get("target_orientation"):
+            target["target_orientation"] = default_orientation
+        if default_aspect is not None and not target.get("target_aspect_ratio"):
+            target["target_aspect_ratio"] = default_aspect
+
+        if not valid_assets:
+            gaps.append({
+                "shot_id": sid,
+                "shot": shot,
+                "contract": None,
+                "duration_seconds": round(dur_sec, 4),
+                "best_score": 0.0,
+                "best_candidate": None,
+                "reason": "no_valid_assets",
+                "missing": ["local_assets"],
+                "mismatches": ["素材库为空或无有效素材"],
+            })
+            continue
+
+        best_score = -1.0
+        best_window: Optional[Dict[str, Any]] = None
+        any_duration_fit = False
+
+        for asset in valid_assets:
+            windows = enumerate_windows(asset, dur_sec)
+            if windows:
+                any_duration_fit = True
+            for w in windows:
+                sc = score_candidate(target, w, preset=preset)
+                if sc > best_score:
+                    best_score = sc
+                    best_window = w
+
+        if not any_duration_fit or best_window is None:
+            gaps.append({
+                "shot_id": sid,
+                "shot": shot,
+                "contract": None,
+                "duration_seconds": round(dur_sec, 4),
+                "best_score": 0.0,
+                "best_candidate": None,
+                "reason": "duration_insufficient",
+                "missing": ["duration"],
+                "mismatches": [f"本地素材可用时长均短于目标镜头时长 ({dur_sec:.2f}s)"],
+            })
+            continue
+
+        reasons = best_window.get("reason_codes") or []
+        if best_score < min_match_score:
+            mismatches = [f"最佳匹配分 {best_score:.3f} 低于阈值 {min_match_score:.3f}"]
+            reason_code = "low_match_score"
+            if "orientation_mismatch" in reasons:
+                mismatches.append("画面方向不符")
+                reason_code = "orientation_mismatch"
+            gaps.append({
+                "shot_id": sid,
+                "shot": shot,
+                "contract": None,
+                "duration_seconds": round(dur_sec, 4),
+                "best_score": round(best_score, 3),
+                "best_candidate": best_window.get("path"),
+                "reason": reason_code,
+                "missing": [],
+                "mismatches": mismatches,
+            })
+        else:
+            matched_shots.append({
+                "shot_id": sid,
+                "shot": shot,
+                "contract": None,
+                "duration_seconds": round(dur_sec, 4),
+                "best_score": round(best_score, 3),
+                "best_candidate": best_window.get("path"),
+                "asset": best_window.get("path"),
+                "reason": "scored",
+                "missing": [],
+                "mismatches": [],
+            })
+
+    status = "BLOCKED" if gaps else "PASSED"
+    return {
+        "status": status,
+        "mode": "heuristic",
+        "total_shots": len(shots),
+        "matched_count": len(matched_shots),
+        "gap_count": len(gaps),
+        "review_count": 0,
+        "gaps": gaps,
+        "review_required": [],
+        "matched_shots": matched_shots,
+        "threshold": contract_threshold,
+        "min_match_score": min_match_score,
     }
 
 

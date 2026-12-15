@@ -56,6 +56,10 @@ description: "复刻剪辑视频：同一段音乐、逐帧照搬参考片的切
 
 ### 5. 编排、分镜单与可播放 HTML 预览（强制前置卡点）
 严格按 [references/editor-review.md](references/editor-review.md) 流程推进：
+0. **智能素材匹配与缺口自动补齐（可选三模式）**：
+   - 运行 `python -X utf8 scripts/smart_workflow.py --events events.json --asset-mode <local|hybrid|sourced> [--media-root <本地素材目录>] [--catalog-dir <离线目录>] [--compose] --out-dir <输出目录>`。
+   - `local` 仅使用本地素材；`hybrid` 先匹配本地素材（校验时长、方向/宽高比、场景/主体/动作/标签），仅对缺口镜头按需求自动检索并回写本地索引；`sourced` 可在无本地素材池时全量按参考片需求检索并组接。
+   - 外部检索支持 `PEXELS_API_KEY`（Pexels）、`PIXABAY_API_KEY`（Pixabay）与离线 `local_catalog`；无 Key 或 `--offline` 时优雅降级并输出 `sourcing_plan.json` 与 `capture_task_sheet.md`。所有模式产出均为 `proposed`，仍须经人工确认与审批门禁（`approve`）后才允许渲染。
 1. **分镜单先行**：每镜列清起止帧、重音帧、一句话目的（观众看什么）、景别、转向方向、主色调、候选 `素材@秒`。
 2. **画质链防劣退**：从源素材单次 Lanczos 复合重采样（裁切、缩放、推拉、旋转一次完成）；严禁整镜帧平均；严禁全屏加高频伪噪点；结合 `cas=0.35` 锐化。
 3. **调色与抠像核验**：参考片提亮 5 倍确认背景灰度；动效型调色在 Lab 空间做逐通道直方图规定化；人物动作严禁倒放（改用 swing 曲线）。
