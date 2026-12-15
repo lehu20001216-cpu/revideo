@@ -256,6 +256,7 @@ def run_smart_workflow(
     validate_source_events(events)
 
     # 1. 初始化素材索引
+    effective_index_path: Optional[str] = index_path
     if mode == "sourced":
         current_index: Dict[str, Any] = {
             "schema_version": CURRENT_SCHEMA_VERSION,
@@ -265,8 +266,8 @@ def run_smart_workflow(
         current_index = copy.deepcopy(index)
     elif media_roots:
         roots = [str(r) for r in media_roots if r]
-        target_index_path = index_path or str(Path(download_dir or ".") / "material_index.json")
-        current_index = build_index(roots, target_index_path, events=events)
+        effective_index_path = index_path or str(Path(download_dir or ".") / "material_index.json")
+        current_index = build_index(roots, effective_index_path, events=events)
     elif index_path and Path(index_path).is_file():
         current_index = load_index(index_path)
     else:
@@ -307,7 +308,7 @@ def run_smart_workflow(
             initial_gaps,
             events,
             current_index,
-            index_path=index_path,
+            index_path=effective_index_path,
             sourcing_plan_out=sourcing_plan_out,
         )
 

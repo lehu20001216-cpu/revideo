@@ -432,6 +432,36 @@ class TestAssetMatchingAndSourcing(unittest.TestCase):
         approved = approve(res["proposed"], decisions, candidates, events, res["index"])
         self.assertEqual(approved["smart_workflow"]["status"], "approved")
 
+    def test_workflow_hybrid_persists_sourced_assets_when_index_path_is_none(self):
+        events = {
+            "mode": "reference", "fps": 30.0, "fps_str": "30/1", "frames": 96, "size": [320, 180],
+            "shots": [
+                {"id": 1, "start": 0, "end": 30, "target_energy": 0.1},
+                {"id": 2, "start": 30, "end": 96, "target_scene": "sea_cloud", "target_energy": 0.1},
+            ],
+        }
+        hybrid_dl = os.path.join(self.tmp_dir, "hybrid_default_idx_dl")
+        provider = LocalCatalogProvider(catalog_manifest=self.manifest_path)
+
+        res = run_smart_workflow(
+            events=events,
+            asset_mode="hybrid",
+            media_roots=[self.local_dir],
+            index_path=None,
+            download_dir=hybrid_dl,
+            providers=[provider],
+            min_match_score=0.72,
+        )
+        self.assertEqual(res["status"], "ready")
+        self.assertEqual(res["sourcing_report"]["sourced_count"], 1)
+
+        expected_idx_path = os.path.join(hybrid_dl, "material_index.json")
+        self.assertTrue(os.path.isfile(expected_idx_path))
+        persisted = load_index(expected_idx_path)
+        sourced_persisted = [a for a in persisted["assets"] if a.get("source_origin") == "sourced"]
+        self.assertEqual(len(sourced_persisted), 1)
+        self.assertEqual(len(persisted["assets"]), len(res["index"]["assets"]))
+
     def test_workflow_sourced_only_mode_without_local_pool_and_compose(self):
         # 完全不提供本地素材目录，自动为全部 2 个契约镜头检索不同素材并通过 compose 波束搜索与 approve
         c1 = ShotContract(

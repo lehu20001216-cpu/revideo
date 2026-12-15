@@ -29,6 +29,7 @@ jobs:
           python -m py_compile \
             scripts/shot_contract.py scripts/gap_analyzer.py \
             scripts/material_index.py scripts/smart_match.py \
+            scripts/smart_reference.py scripts/asset_sourcing.py \
             scripts/smart_compose.py scripts/smart_workflow.py \
             scripts/remake.py tests/test_contract_safety_regression.py
       - name: Run contract safety tests
