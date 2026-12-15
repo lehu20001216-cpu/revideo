@@ -13,38 +13,116 @@ analyze.py 只找切点和鼓点；连续转场、每圈结尾的模糊动效、
   effects.py selftest
 """
 import json
+import math
 import subprocess
 import sys
 import tempfile
 import numpy as np
 
 W = 480
+MAX_BLUR_LEN = 130.0
+
+TRANSITION_ALIASES = {
+    'cut': None,
+    'none': None,
+    'hard': None,
+    'flash': 'fadewhite',
+    'white': 'fadewhite',
+    'whiteout': 'fadewhite',
+    'fadewhite': 'fadewhite',
+    'black': 'fadeblack',
+    'dipblack': 'fadeblack',
+    'diptoblack': 'fadeblack',
+    'fadeblack': 'fadeblack',
+    'crossfade': 'fade',
+    'dissolve': 'dissolve',
+    'fade': 'fade',
+    'whip': 'hblur',
+    'blur': 'hblur',
+    'hblur': 'hblur',
+    'whipleft': 'slideleft',
+    'whipright': 'slideright',
+    'whipup': 'slideup',
+    'whipdown': 'slidedown',
+    'zoomin': 'zoomin',
+}
+
+
+def frame_metrics(frames):
+    """提取逐帧多维画像指标：sharp, motion, extent, luma, white_ratio, black_ratio。"""
+    import cv2
+    sharp, motion, extent = [], [], []
+    luma, white_ratio, black_ratio = [], [], []
+    prev = None
+    for g in frames:
+        if g.ndim == 3:
+            g = cv2.cvtColor(g, cv2.COLOR_BGR2GRAY)
+        gh, gw = g.shape[:2]
+        if gh <= 0 or gw <= 0:
+            raise ValueError(f'非法帧尺寸: {g.shape}')
+        h = max(1, round(gh * W / gw))
+        g = cv2.resize(g, (W, h), interpolation=cv2.INTER_AREA)
+        gf = g.astype(np.float32)
+        sharp.append(float(cv2.Laplacian(gf, cv2.CV_32F).var()))
+        motion.append(float(np.abs(gf - prev).mean()) if prev is not None else np.nan)
+        ys, xs = np.where(g > 30)
+        extent.append(float(((xs.max() - xs.min() + 1) * (ys.max() - ys.min() + 1)) / g.size) if len(xs) else 0.0)
+        luma.append(float(gf.mean()))
+        white_ratio.append(float((g >= 235).mean()))
+        black_ratio.append(float((g <= 18).mean()))
+        prev = gf
+    return {
+        'sharp': np.array(sharp, dtype=np.float64),
+        'motion': np.array(motion, dtype=np.float64),
+        'extent': np.array(extent, dtype=np.float64),
+        'luma': np.array(luma, dtype=np.float64),
+        'white_ratio': np.array(white_ratio, dtype=np.float64),
+        'black_ratio': np.array(black_ratio, dtype=np.float64),
+    }
 
 
 def profile(frames):
     """frames: 灰度 uint8 图的可迭代对象 -> (sharp, motion, extent) 三个 numpy 数组。"""
-    import cv2
-    sharp, motion, extent, prev = [], [], [], None
-    for g in frames:
-        h = round(g.shape[0] * W / g.shape[1])
-        g = cv2.resize(g, (W, h), interpolation=cv2.INTER_AREA)
-        sharp.append(cv2.Laplacian(g.astype(np.float32), cv2.CV_32F).var())
-        motion.append(np.abs(g.astype(np.float32) - prev).mean() if prev is not None else np.nan)
-        ys, xs = np.where(g > 30)
-        extent.append(((xs.max() - xs.min() + 1) * (ys.max() - ys.min() + 1)) / g.size if len(xs) else 0.0)
-        prev = g
-    return np.array(sharp), np.array(motion), np.array(extent)
+    m = frame_metrics(frames)
+    return m['sharp'], m['motion'], m['extent']
 
 
 def dips(sharp, ratio=0.6, win=10):
-    """清晰度比（对前后 win 帧中位数）< ratio 的帧号列表。"""
-    med = np.array([np.median(sharp[max(0, i - win):i + win + 1]) for i in range(len(sharp))])
-    return [i for i, r in enumerate(sharp / np.maximum(med, 1e-6)) if r < ratio]
+    """清晰度比（对前后 win 帧中位数）< ratio 的帧号列表。对全平/纯色静帧不误报。"""
+    arr = np.asarray(sharp, dtype=np.float64)
+    n = len(arr)
+    if n == 0:
+        return []
+    pos = arr[np.isfinite(arr) & (arr > 1e-6)]
+    if pos.size == 0:
+        return []
+    global_med = float(np.median(pos))
+    med = np.empty(n, dtype=np.float64)
+    for i in range(n):
+        window = arr[max(0, i - win):min(n, i + win + 1)]
+        finite_w = window[np.isfinite(window)]
+        m = float(np.median(finite_w)) if finite_w.size else 0.0
+        med[i] = m if m > 1e-6 else global_med
+    return [i for i in range(n) if math.isfinite(arr[i]) and (arr[i] / med[i]) < ratio]
 
 
-def holds(motion):
-    """比前后两帧运动量都低一半以上的单帧（补帧留下的内容停顿）。"""
-    return [i for i in range(1, len(motion) - 1) if motion[i] < 0.5 * min(motion[i - 1], motion[i + 1])]
+def holds(motion, ratio=0.5, min_neighbor=1e-3):
+    """比前后两帧运动量都低一半以上的单帧（补帧留下的内容停顿），过滤 NaN 与静态微噪。"""
+    arr = np.asarray(motion, dtype=np.float64)
+    out = []
+    for i in range(1, len(arr) - 1):
+        cur, nxt = arr[i], arr[i + 1]
+        if not (math.isfinite(cur) and math.isfinite(nxt)):
+            continue
+        prev = arr[i - 1]
+        if math.isfinite(prev):
+            ref = min(prev, nxt)
+        else:
+            # i == 1 时 motion[0] 为 NaN，仅当后一帧明显运动且本帧几乎静止时才计停帧
+            ref = nxt
+        if ref > min_neighbor and cur < ratio * ref:
+            out.append(i)
+    return out
 
 
 def runs(idx):
@@ -55,6 +133,313 @@ def runs(idx):
         else:
             out.append([i, i])
     return out
+
+
+def estimate_blur_length(sharp_ratio, max_len=MAX_BLUR_LEN):
+    """依据清晰度比按 60·(-log10(ratio)) 估算定向模糊像素长度，钳位在 [0, max_len]。"""
+    if not math.isfinite(sharp_ratio) or sharp_ratio >= 1.0:
+        return 0.0
+    r = max(float(sharp_ratio), 1e-6)
+    length = 60.0 * (-math.log10(r))
+    return float(max(0.0, min(length, float(max_len))))
+
+
+def normalize_blur_length(length, src_short_edge, dst_short_edge, max_len=MAX_BLUR_LEN):
+    """按画面短边比例将模糊长度从参考分辨率映射到目标分辨率，并安全钳位。"""
+    if not (math.isfinite(length) and length >= 0.0):
+        raise ValueError(f'模糊长度必须有限且非负: {length!r}')
+    if src_short_edge <= 0 or dst_short_edge <= 0:
+        raise ValueError(f'分辨率短边必须为正: src={src_short_edge!r}, dst={dst_short_edge!r}')
+    scaled = float(length) * (float(dst_short_edge) / float(src_short_edge))
+    return float(max(0.0, min(scaled, float(max_len))))
+
+
+def detect_flash_and_black(luma, white_ratio, black_ratio, win=10):
+    """从逐帧亮度与极亮/极暗像素占比中提取闪白 (flash) 与黑场 (black) 帧段及强度。"""
+    luma = np.asarray(luma, dtype=np.float64)
+    white_ratio = np.asarray(white_ratio, dtype=np.float64)
+    black_ratio = np.asarray(black_ratio, dtype=np.float64)
+    n = len(luma)
+    if n == 0:
+        return [], []
+
+    flash_idx, black_idx = [], []
+    for i in range(n):
+        lo, hi = max(0, i - win), min(n, i + win + 1)
+        local_luma = float(np.median(luma[lo:hi]))
+        # 闪白：极高白像素占比，或绝对高亮度且较局部中位数明显跃升
+        if white_ratio[i] >= 0.55 or (luma[i] >= 215.0 and luma[i] - local_luma >= 45.0):
+            flash_idx.append(i)
+        # 黑场/渐黑：极高暗像素占比且绝对亮度低，且局部并非全黑静帧
+        elif (black_ratio[i] >= 0.80 and luma[i] <= 22.0) or (luma[i] <= 28.0 and local_luma - luma[i] >= 45.0):
+            black_idx.append(i)
+
+    # 若全片几乎都是纯黑或纯白（静帧），不误判为转场动效
+    if len(flash_idx) >= n and n > 2:
+        flash_idx = []
+    if len(black_idx) >= n and n > 2:
+        black_idx = []
+
+    flashes = []
+    for a, b in runs(flash_idx):
+        peak_luma = float(np.max(luma[a:b + 1]))
+        peak_w = float(np.max(white_ratio[a:b + 1]))
+        intensity = float(np.clip(max((peak_luma - 180.0) / 75.0, peak_w), 0.0, 1.0))
+        flashes.append({'start': int(a), 'end': int(b), 'frames': int(b - a + 1), 'peak_luma': round(peak_luma, 2), 'intensity': round(intensity, 3)})
+
+    blacks = []
+    for a, b in runs(black_idx):
+        min_luma = float(np.min(luma[a:b + 1]))
+        peak_b = float(np.max(black_ratio[a:b + 1]))
+        intensity = float(np.clip(max((40.0 - min_luma) / 40.0, peak_b), 0.0, 1.0))
+        blacks.append({'start': int(a), 'end': int(b), 'frames': int(b - a + 1), 'min_luma': round(min_luma, 2), 'intensity': round(intensity, 3)})
+
+    return flashes, blacks
+
+
+def estimate_shake(frames, max_frames=300):
+    """通过相位相关测量相邻帧平移抖动幅度（像素，按 480 宽基准），对短镜头/静帧安全无 NaN。"""
+    import cv2
+    shifts = []
+    prev = None
+    hann = None
+    for idx, g in enumerate(frames):
+        if idx >= max_frames:
+            break
+        if g.ndim == 3:
+            g = cv2.cvtColor(g, cv2.COLOR_BGR2GRAY)
+        gh, gw = g.shape[:2]
+        if gh < 8 or gw < 8:
+            continue
+        h = max(8, round(gh * 240 / gw))
+        small = cv2.resize(g, (240, h), interpolation=cv2.INTER_AREA).astype(np.float32)
+        if prev is not None and prev.shape == small.shape:
+            if float(np.std(small)) > 1e-3 and float(np.std(prev)) > 1e-3:
+                if hann is None or hann.shape != small.shape:
+                    hann = cv2.createHanningWindow((small.shape[1], small.shape[0]), cv2.CV_32F)
+                (dx, dy), resp = cv2.phaseCorrelate(prev, small, hann)
+                if math.isfinite(dx) and math.isfinite(dy) and resp > 0.05:
+                    shifts.append((float(dx) * 2.0, float(dy) * 2.0))
+        prev = small
+
+    if len(shifts) < 2:
+        return {'amplitude_px': 0.0, 'mean_shift_px': 0.0, 'is_shaky': False}
+
+    arr = np.asarray(shifts, dtype=np.float64)
+    # 去除线性匀速摇镜趋势，保留高频抖动
+    hp = np.diff(arr, axis=0)
+    mags = np.hypot(hp[:, 0], hp[:, 1])
+    amp = float(np.percentile(mags, 90))
+    mean_shift = float(np.mean(np.hypot(arr[:, 0], arr[:, 1])))
+    return {
+        'amplitude_px': round(amp, 3),
+        'mean_shift_px': round(mean_shift, 3),
+        'is_shaky': bool(amp >= 2.5),
+    }
+
+
+def map_transition_params(trans, src_fps, dst_fps, prev_shot_frames, curr_shot_frames):
+    """将参考片检测到的转场参数跨帧率/镜头长度归一化映射到目标镜头，避免帧数漂移或越界。"""
+    if not (math.isfinite(src_fps) and src_fps > 0 and math.isfinite(dst_fps) and dst_fps > 0):
+        raise ValueError(f'fps 必须有限且为正: src_fps={src_fps!r}, dst_fps={dst_fps!r}')
+    if prev_shot_frames <= 0 or curr_shot_frames <= 0:
+        raise ValueError(f'相邻镜头帧数必须为正: prev={prev_shot_frames!r}, curr={curr_shot_frames!r}')
+
+    if not trans:
+        return {'type': 'cut', 'frames': 0, 'duration_sec': 0.0, 'intensity': 0.0}
+
+    raw_type = str(trans.get('type', 'cut')).strip().lower()
+    mapped_type = TRANSITION_ALIASES.get(raw_type, raw_type)
+    if mapped_type is None:
+        return {'type': 'cut', 'frames': 0, 'duration_sec': 0.0, 'intensity': 0.0}
+
+    if 'duration_sec' in trans and trans['duration_sec'] is not None:
+        dur_sec = max(0.0, float(trans['duration_sec']))
+    else:
+        src_frames = max(0, int(trans.get('frames', 0)))
+        dur_sec = src_frames / float(src_fps)
+
+    max_allowed = min(int(prev_shot_frames), int(curr_shot_frames)) - 1
+    mapped_frames = int(round(dur_sec * float(dst_fps))) if dur_sec > 0.0 else 0
+    if dur_sec > 0.0 and mapped_frames == 0 and max_allowed >= 1:
+        mapped_frames = 1
+    mapped_frames = max(0, min(mapped_frames, max_allowed))
+
+    intensity = float(trans.get('intensity', 1.0))
+    intensity = float(np.clip(intensity, 0.0, 1.0)) if math.isfinite(intensity) else 1.0
+    if mapped_frames == 0:
+        return {'type': 'cut', 'frames': 0, 'duration_sec': 0.0, 'intensity': 0.0}
+
+    return {
+        'type': mapped_type,
+        'frames': mapped_frames,
+        'duration_sec': round(mapped_frames / float(dst_fps), 6),
+        'intensity': round(intensity, 3),
+    }
+
+
+def detect_boundary_transitions(frames_or_metrics, shots, fps=30.0, window_frames=None):
+    """在每个镜头切点附近检测并分类转场类型：cut / fadewhite / fadeblack / whip / fade。"""
+    if not (math.isfinite(fps) and fps > 0):
+        raise ValueError(f'fps 必须有限且为正: {fps!r}')
+    metrics = frames_or_metrics if isinstance(frames_or_metrics, dict) else frame_metrics(frames_or_metrics)
+    sharp = metrics['sharp']
+    motion = metrics['motion']
+    luma = metrics['luma']
+    white_r = metrics['white_ratio']
+    black_r = metrics['black_ratio']
+    n = len(sharp)
+
+    half_w = int(window_frames) if window_frames is not None else max(3, int(round(fps * 0.25)))
+    dip_set = set(dips(sharp))
+    flashes, blacks = detect_flash_and_black(luma, white_r, black_r)
+    flash_frames = {f for seg in flashes for f in range(seg['start'], seg['end'] + 1)}
+    black_frames = {f for seg in blacks for f in range(seg['start'], seg['end'] + 1)}
+
+    results = []
+    for i in range(1, len(shots)):
+        prev_s, curr_s = shots[i - 1], shots[i]
+        cut_f = int(curr_s['start'])
+        lo = max(int(prev_s['start']), cut_f - half_w)
+        hi = min(int(curr_s['end']), cut_f + half_w)
+        lo = max(0, min(lo, n))
+        hi = max(lo, min(hi, n))
+        if hi <= lo:
+            results.append({
+                'shot_id': curr_s.get('id', i),
+                'boundary_frame': cut_f,
+                'type': 'cut',
+                'frames': 0,
+                'duration_sec': 0.0,
+                'intensity': 0.0,
+                'xfade': None,
+            })
+            continue
+
+        win_range = range(lo, hi)
+        f_hits = [f for f in win_range if f in flash_frames]
+        b_hits = [f for f in win_range if f in black_frames]
+        d_hits = [f for f in win_range if f in dip_set]
+
+        prev_len = int(prev_s['end']) - int(prev_s['start'])
+        curr_len = int(curr_s['end']) - int(curr_s['start'])
+        max_d = max(0, min(prev_len, curr_len) - 1)
+
+        t_type, t_frames, intensity = 'cut', 0, 0.0
+        extra = {}
+        if f_hits:
+            t_type = 'fadewhite'
+            t_frames = max(2, len(f_hits))
+            intensity = float(np.clip(np.max(white_r[f_hits]), 0.3, 1.0))
+        elif b_hits:
+            t_type = 'fadeblack'
+            t_frames = max(2, len(b_hits))
+            intensity = float(np.clip(np.max(black_r[b_hits]), 0.3, 1.0))
+        elif len(d_hits) >= 2:
+            # 区分定向运动模糊/甩镜 (whip) 与普通叠化 (fade)
+            local_med_sharp = float(np.median(sharp[max(0, lo - 6):min(n, hi + 6)]))
+            min_ratio = float(np.min(sharp[d_hits])) / max(local_med_sharp, 1e-6)
+            valid_m = motion[d_hits]
+            valid_m = valid_m[np.isfinite(valid_m)]
+            outer_m = motion[max(1, lo - 6):min(n, hi + 6)]
+            outer_m = outer_m[np.isfinite(outer_m)]
+            med_outer_m = float(np.median(outer_m)) if outer_m.size else 0.0
+            peak_m = float(np.max(valid_m)) if valid_m.size else 0.0
+
+            if min_ratio < 0.35 and peak_m > max(12.0, 1.35 * med_outer_m):
+                t_type = 'whip'
+                t_frames = len(d_hits)
+                intensity = float(np.clip(1.0 - min_ratio, 0.2, 1.0))
+                extra['blur_length'] = round(estimate_blur_length(min_ratio), 1)
+            else:
+                t_type = 'fade'
+                t_frames = len(d_hits)
+                intensity = float(np.clip(1.0 - min_ratio, 0.15, 1.0))
+
+        t_frames = min(t_frames, max_d)
+        if t_frames <= 0:
+            t_type, intensity = 'cut', 0.0
+        mapped = map_transition_params(
+            {'type': t_type, 'frames': t_frames, 'intensity': intensity},
+            src_fps=fps,
+            dst_fps=fps,
+            prev_shot_frames=prev_len,
+            curr_shot_frames=curr_len,
+        )
+        entry = {
+            'shot_id': curr_s.get('id', i),
+            'boundary_frame': cut_f,
+            'type': t_type,
+            'frames': mapped['frames'],
+            'duration_sec': mapped['duration_sec'],
+            'intensity': mapped['intensity'],
+            'xfade': {'type': mapped['type'], 'frames': mapped['frames']} if mapped['frames'] > 0 else None,
+        }
+        entry.update(extra)
+        results.append(entry)
+    return results
+
+
+def extract_shot_effects(frames, shots=None, fps=30.0):
+    """综合提取参考视频的转场、闪白/黑场、模糊段、逐镜运动曲线与抖动参数。"""
+    frame_list = list(frames)
+    n = len(frame_list)
+    if shots is None:
+        shots = [{'id': 0, 'start': 0, 'end': n}] if n > 0 else []
+
+    metrics = frame_metrics(frame_list)
+    sharp, motion, luma = metrics['sharp'], metrics['motion'], metrics['luma']
+    flashes, blacks = detect_flash_and_black(luma, metrics['white_ratio'], metrics['black_ratio'])
+
+    dip_idx = dips(sharp)
+    global_med = float(np.median(sharp[sharp > 1e-6])) if np.any(sharp > 1e-6) else 1.0
+    blur_segments = []
+    for a, b in runs(dip_idx):
+        min_ratio = float(np.min(sharp[a:b + 1])) / max(global_med, 1e-6)
+        blur_segments.append({
+            'start': int(a),
+            'end': int(b),
+            'frames': int(b - a + 1),
+            'min_sharp_ratio': round(min_ratio, 3),
+            'estimated_blur_length': round(estimate_blur_length(min_ratio), 1),
+        })
+
+    boundary_transitions = detect_boundary_transitions(metrics, shots, fps=fps)
+
+    shot_profiles = []
+    for s in shots:
+        sa = max(0, int(s['start']))
+        sb = min(n, int(s['end']))
+        seg_m = motion[sa + 1:sb] if sb - sa > 1 else np.array([], dtype=np.float64)
+        seg_m = seg_m[np.isfinite(seg_m)]
+        mean_m = float(np.mean(seg_m)) if seg_m.size else 0.0
+        if seg_m.size and mean_m > 1e-6:
+            norm_curve = [round(float(v / mean_m), 3) for v in seg_m]
+            speed_ratio = float(np.max(seg_m) / max(np.min(seg_m), 1e-3))
+        else:
+            norm_curve = [1.0] * max(0, sb - sa - 1)
+            speed_ratio = 1.0
+        shake = estimate_shake(frame_list[sa:sb]) if sb > sa else {'amplitude_px': 0.0, 'mean_shift_px': 0.0, 'is_shaky': False}
+        shot_profiles.append({
+            'shot_id': s.get('id'),
+            'start': sa,
+            'end': sb,
+            'mean_motion': round(mean_m, 3),
+            'motion_curve': norm_curve,
+            'has_speed_ramp': bool(seg_m.size >= 4 and speed_ratio >= 2.5),
+            'shake': shake,
+        })
+
+    return {
+        'frames': n,
+        'fps': float(fps),
+        'boundary_transitions': boundary_transitions,
+        'flash_segments': flashes,
+        'black_segments': blacks,
+        'blur_segments': blur_segments,
+        'holds': holds(motion),
+        'shots': shot_profiles,
+    }
 
 
 def read_gray(path, start=0, n=None):
@@ -92,13 +477,16 @@ def read_gray(path, start=0, n=None):
 def detail(path, start, k, m=12):
     """均匀取 m 帧，统一到 1080 高后 Laplacian 方差的中位数。profile 缩到 480 宽，量不出放大和多次转码造成的发虚。"""
     import cv2
+    if k <= 0 or m <= 0:
+        raise ValueError(f'清晰度抽样参数必须为正: k={k!r}, m={m!r}')
     v = []
-    wanted = set(np.linspace(0, k - 1, m).astype(int))
+    wanted = set(np.linspace(0, k - 1, min(m, k)).astype(int))
     count = 0
     for i, g in enumerate(read_gray(path, start, k)):
         count += 1
         if i in wanted:
-            g = cv2.resize(g, (round(g.shape[1] * 1080 / g.shape[0]), 1080), interpolation=cv2.INTER_AREA)
+            w_out = max(1, round(g.shape[1] * 1080 / max(g.shape[0], 1)))
+            g = cv2.resize(g, (w_out, 1080), interpolation=cv2.INTER_AREA)
             v.append(cv2.Laplacian(g.astype(np.float32), cv2.CV_32F).var())
     if count != k:
         raise ValueError(f'{path}: 清晰度抽样要求 {k} 帧，实际 {count} 帧')
@@ -113,14 +501,17 @@ def cmd_energy(events, ref, out, svg, ref_start=0):
         ev = json.load(stream)
     shots = ev.get('shots', [])
     if len(shots) < 2:  # 没有硬切的片按 1 秒一格
-        step = round(ev.get('fps', 30))
+        step = max(1, round(ev.get('fps', 30)))
         shots = [{'id': a // step, 'start': a, 'end': min(a + step, ev['frames'])} for a in range(0, ev['frames'], step)]
+    if not shots:
+        raise SystemExit('事件表没有有效镜头')
     end = shots[-1]['end']
 
     def per_shot(path, start):
         L, M, prev = [], [], None
         for g in read_gray(path, int(start), end):
-            g = cv2.resize(g, (W, round(g.shape[0] * W / g.shape[1])), interpolation=cv2.INTER_AREA).astype(np.float32)
+            h = max(1, round(g.shape[0] * W / max(g.shape[1], 1)))
+            g = cv2.resize(g, (W, h), interpolation=cv2.INTER_AREA).astype(np.float32)
             L.append(g.mean())
             M.append(np.abs(g - prev).mean() if prev is not None else 0.0)
             prev = g
@@ -128,7 +519,10 @@ def cmd_energy(events, ref, out, svg, ref_start=0):
             raise SystemExit(f"{path} 只读到 {len(L)} 帧，事件表要 {end} 帧")
         L, M = np.array(L), np.array(M)
         # 运动量不算切点那一帧的跳变
-        return [L[s['start']:s['end']].mean() for s in shots], [M[s['start'] + 1:s['end']].mean() if s['end'] - s['start'] > 1 else 0.0 for s in shots]
+        return (
+            [float(L[s['start']:s['end']].mean()) if s['end'] > s['start'] else 0.0 for s in shots],
+            [float(M[s['start'] + 1:s['end']].mean()) if s['end'] - s['start'] > 1 else 0.0 for s in shots],
+        )
 
     (rl, rm), (ol, om) = per_shot(ref, ref_start), per_shot(out, 0)
     drum = [max([e.get('drum_env') or 0 for e in ev.get('events', []) if s['start'] <= e['f'] < s['end']] or [0]) for s in shots]
@@ -166,6 +560,9 @@ def cmd_energy(events, ref, out, svg, ref_start=0):
 
 def cmd_dips(video, start=0, n=None):
     s, m, e = profile(read_gray(video, int(start), int(n) if n else None))
+    if len(s) == 0:
+        print('FAIL 未读取到任何帧')
+        return False
     d, h = dips(s), holds(m)
     off = int(start)
     print("凹陷帧段 (起,止,最低清晰度比):", [(a + off, b + off, round(float(np.min(s[a:b + 1] / max(np.median(s), 1e-6))), 2)) for a, b in runs(d)])
@@ -192,7 +589,13 @@ def cmd_compare(ref, out, ref_start=0, n=None):
     hr, ho = len(holds(rm[:k])) / k, len(holds(om[:k])) / k
     print(f"[停帧] 参考 {hr:.0%}  复刻 {ho:.0%}", "WARN 差 > 5 个百分点" if abs(hr - ho) > 0.05 else "")
     for lo in range(1, k, 60):
-        a, b = np.nanmean(rm[lo:lo + 60]), np.nanmean(om[lo:lo + 60])
+        seg_r = rm[lo:lo + 60]
+        seg_o = om[lo:lo + 60]
+        fin_r = seg_r[np.isfinite(seg_r)]
+        fin_o = seg_o[np.isfinite(seg_o)]
+        if not fin_r.size or not fin_o.size:
+            continue
+        a, b = float(np.mean(fin_r)), float(np.mean(fin_o))
         if not 0.7 <= b / max(a, 1e-6) <= 1.4:
             print(f"[运动量] 帧 {lo}-{lo + 60}: 参考 {a:.2f} 复刻 {b:.2f}  WARN 比值超出 0.7–1.4")
     er, eo = np.median(re_[:k]), np.median(oe[:k])
