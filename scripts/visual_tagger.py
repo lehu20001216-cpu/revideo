@@ -153,8 +153,50 @@ def _rgb_to_hsv_arrays(rgb: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndar
     return h, s, v
 
 
+def _load_image_rgb_ffmpeg(path: str) -> np.ndarray:
+    """Fallback still-image loader using ffprobe + ffmpeg raw RGB24 pipe."""
+    probe_cmd = [
+        "ffprobe",
+        "-v", "error",
+        "-select_streams", "v:0",
+        "-show_entries", "stream=width,height",
+        "-of", "json",
+        path,
+    ]
+    probe_res = subprocess.run(
+        probe_cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=True,
+    )
+    meta = json.loads(probe_res.stdout)
+    streams = meta.get("streams", [])
+    if not streams:
+        raise RuntimeError(f"No image stream found in '{path}'")
+    width = int(streams[0].get("width") or 0)
+    height = int(streams[0].get("height") or 0)
+    if width <= 0 or height <= 0:
+        raise RuntimeError(f"Invalid image dimensions ({width}x{height}) for '{path}'")
+
+    dec_cmd = [
+        "ffmpeg",
+        "-v", "error",
+        "-i", path,
+        "-frames:v", "1",
+        "-f", "rawvideo",
+        "-pix_fmt", "rgb24",
+        "-",
+    ]
+    dec_res = subprocess.run(dec_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+    expected_bytes = width * height * 3
+    if len(dec_res.stdout) < expected_bytes:
+        raise RuntimeError(f"FFmpeg decoded insufficient image bytes for '{path}'")
+    return np.frombuffer(dec_res.stdout[:expected_bytes], dtype=np.uint8).reshape((height, width, 3)).copy()
+
+
 def _load_image_rgb(path: str) -> Tuple[np.ndarray, str]:
-    """Load a still image as RGB uint8 numpy array with OpenCV + PIL fallback."""
+    """Load a still image as RGB uint8 numpy array with OpenCV, PIL, and FFmpeg fallback."""
     if _HAS_CV2 and cv2 is not None:
         img = cv2.imread(path, cv2.IMREAD_COLOR)
         if img is not None and img.size > 0:
@@ -166,7 +208,15 @@ def _load_image_rgb(path: str) -> Tuple[np.ndarray, str]:
             rgb = np.asarray(pil_img.convert("RGB"), dtype=np.uint8)
             return rgb, "pil"
 
-    raise RuntimeError(f"Unable to load image '{path}': neither OpenCV nor Pillow could decode it")
+    try:
+        rgb = _load_image_rgb_ffmpeg(path)
+        return rgb, "ffmpeg"
+    except Exception:
+        pass
+
+    raise RuntimeError(
+        f"Unable to load image '{path}': neither OpenCV, Pillow, nor FFmpeg could decode it"
+    )
 
 
 def _probe_video_ffprobe(path: str) -> Dict[str, Any]:
@@ -203,7 +253,10 @@ def _probe_video_ffprobe(path: str) -> Dict[str, Any]:
         except ValueError:
             fps = 0.0
     dur_raw = s.get("duration") or fmt.get("duration")
-    duration_s = float(dur_raw) if dur_raw is not None else 0.0
+    try:
+        duration_s = float(dur_raw) if dur_raw is not None else 0.0
+    except (TypeError, ValueError):
+        duration_s = 0.0
     return {
         "width": width,
         "height": height,
@@ -345,7 +398,7 @@ def extract_keyframes(path: Union[str, Path], max_frames: int = 8) -> Dict[str, 
     """Extract representative RGB keyframes from a video or load a still image.
 
     Uses OpenCV `cv2.VideoCapture` / `cv2.imread` primarily, with graceful
-    fallback to `ffprobe`/`ffmpeg` for videos and `PIL` for still images.
+    fallback to `ffprobe`/`ffmpeg` for videos and `PIL` or `ffmpeg` for still images.
     """
     media_path = Path(path)
     if not media_path.exists():

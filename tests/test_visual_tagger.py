@@ -364,8 +364,18 @@ class TestVisualTagger(unittest.TestCase):
     def test_graceful_fallback_without_opencv(self) -> None:
         with mock.patch.object(visual_tagger, "_HAS_CV2", False), mock.patch.object(visual_tagger, "cv2", None):
             img_res = tag_media(self.warm_img)
-            self.assertEqual(img_res["backend"], "pil")
+            expected_img_backend = "pil" if visual_tagger._HAS_PIL else "ffmpeg"
+            self.assertEqual(img_res["backend"], expected_img_backend)
+            self.assertEqual(img_res["width"], 320)
+            self.assertEqual(img_res["height"], 180)
             self.assertIn("warm", img_res["color_mood"])
+
+            with mock.patch.object(visual_tagger, "_HAS_PIL", False), mock.patch.object(visual_tagger, "Image", None):
+                ffmpeg_img_res = tag_media(self.warm_img)
+                self.assertEqual(ffmpeg_img_res["backend"], "ffmpeg")
+                self.assertEqual(ffmpeg_img_res["width"], 320)
+                self.assertEqual(ffmpeg_img_res["height"], 180)
+                self.assertIn("warm", ffmpeg_img_res["color_mood"])
 
             vid_static = tag_media(self.static_video, max_frames=6)
             vid_moving = tag_media(self.moving_video, max_frames=6)
