@@ -8,7 +8,13 @@ import subprocess
 import sys
 from pathlib import Path
 
-from PIL import Image, ImageDraw
+try:
+    from PIL import Image, ImageDraw
+except ImportError:
+    Image = None
+    ImageDraw = None
+    import cv2
+    import numpy as np
 
 W, H = 480, 270
 
@@ -19,7 +25,33 @@ def grab(video, frame):
                         '-f', 'image2pipe', '-vcodec', 'png', '-'], capture_output=True)
     if p.returncode or not p.stdout:
         return None
-    return Image.open(io.BytesIO(p.stdout)).convert('RGB')
+    if Image is not None:
+        return Image.open(io.BytesIO(p.stdout)).convert('RGB')
+    arr = np.frombuffer(p.stdout, dtype=np.uint8)
+    img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    return img if img is not None else None
+
+
+def _save_pair(pair, of, path):
+    if Image is not None:
+        canvas = Image.new('RGB', (W * 2 + 20, H + 30), '#181818')
+        draw = ImageDraw.Draw(canvas)
+        for j, (tag, frame, image) in enumerate(pair):
+            canvas.paste(image, (j * (W + 20), 30))
+            label = f'{tag} F{frame}' + ('（阶段未出现）' if tag == 'out' and of is None else '')
+            draw.text((j * (W + 20) + 4, 8), label, fill='white')
+        canvas.save(path)
+        return
+    canvas = np.full((H + 30, W * 2 + 20, 3), 0x18, dtype=np.uint8)
+    for j, (tag, frame, image) in enumerate(pair):
+        if image.shape[1] != W or image.shape[0] != H:
+            image = cv2.resize(image, (W, H), interpolation=cv2.INTER_AREA)
+        x0 = j * (W + 20)
+        canvas[30:30 + H, x0:x0 + W] = image
+        label = f'{tag} F{frame}' + (' (missing)' if tag == 'out' and of is None else '')
+        cv2.putText(canvas, label, (x0 + 4, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1, cv2.LINE_AA)
+    if not cv2.imwrite(str(path), canvas):
+        raise RuntimeError(f'Failed to write anchor image: {path}')
 
 
 def count_frames(video):
@@ -64,14 +96,8 @@ def main():
                     break
                 pair.append((tag, frame, image))
             else:
-                canvas = Image.new('RGB', (W * 2 + 20, H + 30), '#181818')
-                draw = ImageDraw.Draw(canvas)
-                for j, (tag, frame, image) in enumerate(pair):
-                    canvas.paste(image, (j * (W + 20), 30))
-                    label = f'{tag} F{frame}' + ('（阶段未出现）' if tag == 'out' and of is None else '')
-                    draw.text((j * (W + 20) + 4, 8), label, fill='white')
                 path = o.dir / f"shot_{shot['id']:03d}_anchor_{i + 1}.png"
-                canvas.save(path)
+                _save_pair(pair, of, path)
                 rows.append({'shot': shot['id'], 'phase': phase, 'ref_frame': rf, 'out_frame': of,
                              'diff': None if of is None else of - rf, 'image': str(path)})
     (o.dir / 'anchors.json').write_text(json.dumps(rows, ensure_ascii=False, indent=1), encoding='utf-8')
