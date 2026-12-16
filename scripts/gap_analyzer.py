@@ -490,7 +490,7 @@ def generate_capture_task_sheet(gap_result: Dict[str, Any], out_path: Path) -> P
             f"1. 进入 {_human(c.scene_type)} 场景，准备 {_human(c.subject)}，调整为 {_human(c.framing)} 景别并隐藏 HUD。",
             f"2. 开始录屏，先保留约 3 秒稳定画面，再完成 {_human(c.action)}。",
             f"3. 按 {_human(c.camera_motion)} 指令运镜，动作结束后再保留约 3 秒，累计至少录 {capture_s:g} 秒。",
-            f"4. 将原始视频存入素材目录；选出包含完整动作的时间窗口，再重新构建素材索引。",
+            "4. 将原始视频存入素材目录；选出包含完整动作的时间窗口，再重新构建素材索引。",
             f"- 缺口依据：{_cell(item.get('reason', '未找到合格候选'))}",
         ])
         if c.match_cut:

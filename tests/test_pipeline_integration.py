@@ -27,7 +27,6 @@ from scripts.extra_asset_providers import (
 from scripts.material_index import (
     build_index,
     enrich_index_with_visual_tags,
-    index_single_asset,
 )
 from scripts.remake import _maybe_smart_reframe_shot, probe
 from scripts.smart_schema import fingerprint_render_plan
@@ -545,8 +544,8 @@ class TestPipelineIntegration(unittest.TestCase):
     # ------------------------------------------------------------------
     def test_visual_review_report_and_single_shot_swap_safety_gate(self) -> None:
         media_dir = self.root / "review_media"
-        clip1 = _make_video(media_dir / "clip1.mp4", width=240, height=136, fps=15, duration_s=2.0, bgr_color=(40, 80, 180))
-        clip2 = _make_video(media_dir / "clip2.mp4", width=240, height=136, fps=15, duration_s=2.0, bgr_color=(40, 180, 80))
+        _make_video(media_dir / "clip1.mp4", width=240, height=136, fps=15, duration_s=2.0, bgr_color=(40, 80, 180))
+        _make_video(media_dir / "clip2.mp4", width=240, height=136, fps=15, duration_s=2.0, bgr_color=(40, 180, 80))
         swap_clip = _make_video(self.root / "swap_alt.mp4", width=240, height=136, fps=15, duration_s=2.0, bgr_color=(180, 40, 180))
 
         events = {
@@ -898,7 +897,7 @@ class TestPipelineIntegration(unittest.TestCase):
 
     def test_enrich_index_with_visual_tags_preserves_atomic_write(self) -> None:
         media_dir = self.root / "atomic_media"
-        clip = _make_video(media_dir / "clip.mp4", width=160, height=90, fps=15, duration_s=1.0)
+        _make_video(media_dir / "clip.mp4", width=160, height=90, fps=15, duration_s=1.0)
         idx_path = self.root / "atomic_index.json"
         base_index = build_index([str(media_dir)], str(idx_path), auto_tag=False)
 

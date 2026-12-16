@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from scripts.material_index import build_index, load_index
+from scripts.material_index import build_index
 from scripts.smart_match import propose
 from scripts.smart_timeline import generate_original_timeline
 from scripts.smart_compose import compose

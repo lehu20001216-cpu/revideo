@@ -3,7 +3,11 @@
   --rea   rea-video decompose 的 breakdown.json，切点以它为准，PySceneDetect 只做对照
   --song  原声出自的整首歌，算出参考片音轨在歌里的起点（song_offset）
 事件帧只报告离鼓点多远，绝不吸附到拍点上：原片画面常比鼓点早 1 帧，这本身要照搬。"""
-import argparse, json, os, subprocess, wave
+import argparse
+import json
+import os
+import subprocess
+import wave
 
 import cv2
 import numpy as np
@@ -42,19 +46,22 @@ _STANDARD_CFR_RATES = (24, 25, 30, 50, 60)
 
 
 def _probe_video_stream(v):
-    out = subprocess.check_output(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_entries',
-                                   'stream=width,height,r_frame_rate,avg_frame_rate,nb_frames', '-of', 'json', v])
-    return json.loads(out)['streams'][0]
+    try:
+        from scripts.media_probe import probe_video_stream
+    except ImportError:
+        from media_probe import probe_video_stream
+    return probe_video_stream(
+        v,
+        entries='stream=width,height,r_frame_rate,avg_frame_rate,nb_frames',
+    )['streams'][0]
 
 
 def _has_audio_stream(v):
     try:
-        out = subprocess.check_output(['ffprobe', '-v', 'error', '-select_streams', 'a:0',
-                                       '-show_entries', 'stream=codec_type', '-of', 'csv=p=0', v],
-                                      stderr=subprocess.DEVNULL)
-        return bool(out.strip())
-    except (subprocess.CalledProcessError, OSError):
-        return False
+        from scripts.media_probe import has_audio_stream
+    except ImportError:
+        from media_probe import has_audio_stream
+    return bool(has_audio_stream(v))
 
 
 def _choose_target_cfr(r_frame_rate, avg_frame_rate, target_fps=None):
@@ -257,9 +264,11 @@ def detect_events(area, peak):
     moving = base > 0.02                       # 前后几帧本身就在变
     cont, s = [], None
     for i, m in enumerate(np.r_[moving, False]):
-        if m and s is None: s = i
+        if m and s is None:
+            s = i
         if not m and s is not None:
-            if i - s >= 6: cont.append([s, i - 1])
+            if i - s >= 6:
+                cont.append([s, i - 1])
             s = None
     still = peak < DIFF_T
     onsets = [i for i in range(3, len(peak)) if not still[i] and still[i - 3:i].all()]
@@ -327,7 +336,10 @@ def _drums_fallback(wav_path, fps):
     else:
         env = np.zeros_like(env)
     tt = np.arange(len(env)) * hop / float(sr)
-    env_at = lambda f: round(float(env[(tt >= (f - 1) / fps) & (tt <= (f + 1) / fps)].max(initial=0)), 2)
+
+    def env_at(f):
+        return round(float(env[(tt >= (f - 1) / fps) & (tt <= (f + 1) / fps)].max(initial=0)), 2)
+
     min_dist = max(1, int(round(0.15 * sr / hop)))
     on, _ = _find_peaks(env, height=0.25, distance=min_dist)
     if len(on) == 0:
@@ -355,7 +367,8 @@ def drums(v, fps):
     env = env / (env.max() or 1)
     tt = librosa.frames_to_time(np.arange(len(env)), sr=sr, hop_length=256)
     # ±1 帧：只问「这一帧本身有没有鼓」；±2 会把隔壁那下鼓的峰框进来（尼康 26 帧）
-    env_at = lambda f: round(float(env[(tt >= (f - 1) / fps) & (tt <= (f + 1) / fps)].max(initial=0)), 2)
+    def env_at(f):
+        return round(float(env[(tt >= (f - 1) / fps) & (tt <= (f + 1) / fps)].max(initial=0)), 2)
     on = librosa.onset.onset_detect(onset_envelope=env, sr=sr, hop_length=256, units='frames')
     tempo = float(np.atleast_1d(librosa.beat.beat_track(y=y, sr=sr)[0])[0])
     if len(on) == 0:
@@ -393,8 +406,10 @@ def song_offset(clip, song):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('video'); ap.add_argument('out')
-    ap.add_argument('--rea'); ap.add_argument('--song')
+    ap.add_argument('video')
+    ap.add_argument('out')
+    ap.add_argument('--rea')
+    ap.add_argument('--song')
     ap.add_argument('--normalize-vfr', action='store_true', default=False,
                     help='检测到可变帧率（VFR）时自动转码为精确恒定帧率（CFR）后再分析')
     ap.add_argument('--target-fps', default=None,
@@ -427,7 +442,8 @@ def main():
     df = np.array([d['f'] for d in dr]) if dr else np.array([10 ** 9])
 
     bounds = [0] + cuts + [n]
-    shot_of = lambda f: next(j for j in range(len(bounds) - 1) if bounds[j] <= f < bounds[j + 1]) + 1
+    def shot_of(f):
+        return next(j for j in range(len(bounds) - 1) if bounds[j] <= f < bounds[j + 1]) + 1
     strong = set(peaks) | set(cuts)
     events = []
     for f in sorted(strong | set(onsets)):
@@ -496,12 +512,13 @@ def main():
 def tool_versions():
     v = {'librosa': librosa.__version__ if librosa is not None else 'fallback', 'opencv': cv2.__version__}
     try:
-        import scenedetect; v['scenedetect'] = scenedetect.__version__
+        import scenedetect
+        v['scenedetect'] = scenedetect.__version__
     except ImportError:
         pass
     try:
         r = subprocess.run(['uv', 'tool', 'list', '--show-version-specifiers'], capture_output=True, text=True)
-        v['rea-video'] = next((l.strip() for l in r.stdout.splitlines() if l.startswith('rea-video')), None)
+        v['rea-video'] = next((line.strip() for line in r.stdout.splitlines() if line.startswith('rea-video')), None)
     except OSError:
         pass
     return v

@@ -697,7 +697,8 @@ def main(path, top, fps, sheet, audio_mode=False):
 def selftest():
     import cv2
     rng = np.random.default_rng(0)
-    tex = lambda h, w: cv2.GaussianBlur(rng.integers(0, 255, (h, w)).astype(np.uint8), (0, 0), 3)
+    def tex(h, w):
+        return cv2.GaussianBlur(rng.integers(0, 255, (h, w)).astype(np.uint8), (0, 0), 3)
     bg, obj = tex(H, W + 80), tex(60, 60)
     fr = []
     for i in range(80):

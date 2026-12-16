@@ -24,7 +24,6 @@ from scripts.smart_reframe import (
     parse_aspect_ratio,
     parse_resolution,
     plan_reframe_trajectory,
-    reframe_frame,
     reframe_image,
     reframe_video,
     save_reframe_plan,

@@ -2,7 +2,6 @@
 用法: python anchors.py events.json ref.mp4 out.mp4 <dir> [--max-diff N]
 anchors 结构: [{"phase": "收刀完成", "ref_frame": 470, "out_frame": 470}]；out_frame 为 null 表示成片未出现该阶段。"""
 import argparse
-import io
 import json
 import subprocess
 import sys
@@ -98,28 +97,11 @@ def _parse_positive_int(raw):
 
 
 def count_frames(video):
-    # 1. 优先快速读取容器流元数据 nb_frames（O(1) 无需解码）
-    out = subprocess.check_output([
-        'ffprobe', '-v', 'error', '-select_streams', 'v:0',
-        '-show_entries', 'stream=nb_frames', '-of', 'csv=p=0', str(video),
-    ])
-    val = _parse_positive_int(out)
-    if val is not None:
-        return val
-    # 2. 次优：按包计数（无需全帧像素解码）
-    out = subprocess.check_output([
-        'ffprobe', '-v', 'error', '-count_packets', '-select_streams', 'v:0',
-        '-show_entries', 'stream=nb_read_packets', '-of', 'csv=p=0', str(video),
-    ])
-    val = _parse_positive_int(out)
-    if val is not None:
-        return val
-    # 3. 最终兜底：逐帧计数
-    out = subprocess.check_output([
-        'ffprobe', '-v', 'error', '-count_frames', '-select_streams', 'v:0',
-        '-show_entries', 'stream=nb_read_frames', '-of', 'csv=p=0', str(video),
-    ])
-    return int(out)
+    try:
+        from scripts.media_probe import count_video_frames
+    except ImportError:
+        from media_probe import count_video_frames
+    return count_video_frames(video)
 
 
 def main():

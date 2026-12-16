@@ -29,7 +29,7 @@ class TestSmartTimeline(unittest.TestCase):
         target = 100
         tl = generate_original_timeline(target_frames=target, fps_str="25/1")
         self.assertEqual(tl["frames"], target)
-        
+
         # 检验连续性
         curr = 0
         for s in tl["shots"]:

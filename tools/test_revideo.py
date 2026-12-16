@@ -1,32 +1,31 @@
 """Regression probes for the installed revideo scripts. Media fixtures stay temporary."""
-import importlib.util
 import json
-from pathlib import Path
 import os
 import subprocess
-import sys
 import tempfile
+from pathlib import Path
 
 import numpy as np
 
-ROOT = Path(__file__).resolve().parent.parent / 'scripts'
-REPO = Path(__file__).resolve().parent.parent
-PROJECT = Path(__file__).resolve().parent.parent
-PYTHON = sys.executable
+try:
+    from tools._common import (
+        PYTHON,
+        REPO_ROOT as REPO,
+        SCRIPTS_ROOT as ROOT,
+        load_script_module as load,
+        run_tool_command as run,
+    )
+except ImportError:
+    from _common import (
+        PYTHON,
+        REPO_ROOT as REPO,
+        SCRIPTS_ROOT as ROOT,
+        load_script_module as load,
+        run_tool_command as run,
+    )
+
+PROJECT = REPO
 RESULTS = []
-
-
-def load(name):
-    spec = importlib.util.spec_from_file_location(name, ROOT / (name + '.py'))
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-def run(args):
-    return subprocess.run([str(a) for a in args], capture_output=True, text=True,
-                          encoding='utf-8', errors='replace', timeout=90)
 
 
 def record(name, passed, **details):

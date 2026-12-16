@@ -7,7 +7,7 @@ import os
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, Optional, Sequence
 
 _REPO_ROOT = str(Path(__file__).resolve().parent.parent)
 if _REPO_ROOT not in sys.path:
@@ -26,13 +26,12 @@ from scripts.material_index import (
     enrich_index_with_visual_tags,
     load_index,
 )
-from scripts.shot_contract import ShotContract, evaluate_match_cut_transition, validate_contracts
+from scripts.shot_contract import evaluate_match_cut_transition, preflight_contracts
 from scripts.smart_compose import compose
 from scripts.smart_match import enumerate_windows, propose
 
 from scripts.smart_schema import (
     fingerprint_render_plan,
-    validate_smart_workflow,
     validate_decisions,
     validate_source_events,
 )
@@ -73,7 +72,7 @@ def build_proposed_plan(events: Dict[str, Any], candidates: Dict[str, Any]) -> D
                 "candidate_id": top1.get("candidate_id"),
                 "score": top1.get("score")
             }
-            
+
     proposed["smart_workflow"] = {
         "schema_version": 1,
         "status": "proposed",
@@ -107,7 +106,7 @@ def approve(
         for attr in ("fps", "fps_str", "frames"):
             if proposed_events.get(attr) != source_events.get(attr):
                 raise ValueError(f"SMART_WORKFLOW_REFERENCE_TIMELINE_ALTERED: {attr} changed")
-        
+
         p_shots = proposed_events.get("shots", [])
         s_shots = source_events.get("shots", [])
         if len(p_shots) != len(s_shots):
@@ -140,13 +139,16 @@ def approve(
     raw_contracts = proposed_events.get("contracts") or source_events.get("contracts")
     contracts_by_id = {}
     if raw_contracts:
-        parsed = [
-            c if isinstance(c, ShotContract) else ShotContract.from_dict(c)
-            for c in raw_contracts
-        ]
         from fractions import Fraction
         fps = float(Fraction(str(proposed_events.get("fps_str") or proposed_events.get("fps") or 30)))
-        validate_contracts(parsed, fps=fps, shots=approved["shots"])
+        parsed = preflight_contracts(
+            raw_contracts,
+            fps=fps,
+            shots=approved["shots"],
+            required=True,
+            required_message="CONTRACTS_REQUIRED: 智能审批缺少镜头契约",
+            error_cls=MaterialDeficitError,
+        )
         contracts_by_id = {c.id: c for c in parsed}
         if index is None or not isinstance(index.get("assets"), list):
             raise MaterialDeficitError("CONTRACT_INDEX_REQUIRED: 审批含镜头契约的方案必须提供最新素材索引")

@@ -171,7 +171,7 @@ def generate_preview(
         <div class="shot" onclick="seekPlayer({start_sec})" data-start-frame="{start}" data-end-frame="{end}">
             <span class="shot-id">镜头 #{sid}</span>
             <span class="meta-tag">{role}</span>
-            <span>区间: {start} ~ {end} 帧 ({dur_frames} 帧 / {dur_sec:.2f}s)</span> | 
+            <span>区间: {start} ~ {end} 帧 ({dur_frames} 帧 / {dur_sec:.2f}s)</span> |
             <span>匹配分: <b>{score}</b></span>
             <div style="margin-top:6px; color:#bbb; font-size: 13px;">素材: <code>{mat}</code> (入点: {mat_in}s)</div>
         </div>

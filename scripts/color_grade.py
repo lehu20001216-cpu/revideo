@@ -234,22 +234,19 @@ def _write_image_rgb(path: Path, rgb: np.ndarray) -> None:
 
 def _probe_video(path: Path) -> Tuple[int, int, float, float]:
     """Return (width, height, duration_sec, fps) for a video using ffprobe."""
-    cmd = [
-        "ffprobe",
-        "-v",
-        "error",
-        "-select_streams",
-        "v:0",
-        "-show_entries",
-        "stream=width,height,r_frame_rate,duration:format=duration",
-        "-of",
-        "json",
-        str(path),
-    ]
-    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
-    if res.returncode != 0:
-        raise RuntimeError(f"ffprobe failed for {path}: {res.stderr.strip()}")
-    meta = json.loads(res.stdout or "{}")
+    try:
+        from scripts.media_probe import parse_fps_fraction, probe_video_stream
+    except ImportError:
+        from media_probe import parse_fps_fraction, probe_video_stream
+    try:
+        meta = probe_video_stream(
+            path,
+            entries="stream=width,height,r_frame_rate,duration:format=duration",
+        )
+    except (subprocess.CalledProcessError, OSError) as exc:
+        stderr = getattr(exc, "stderr", b"")
+        err_msg = stderr.decode("utf-8", errors="replace").strip() if isinstance(stderr, (bytes, bytearray)) else str(exc)
+        raise RuntimeError(f"ffprobe failed for {path}: {err_msg}") from exc
     streams = meta.get("streams") or []
     if not streams:
         raise ValueError(f"No video stream found in {path}")
@@ -258,22 +255,7 @@ def _probe_video(path: Path) -> Tuple[int, int, float, float]:
     h = int(s["height"])
     dur_str = s.get("duration") or meta.get("format", {}).get("duration")
     duration = float(dur_str) if dur_str and dur_str != "N/A" else 0.0
-
-    fps = 30.0
-    r_fps = s.get("r_frame_rate", "")
-    if "/" in r_fps:
-        num, den = r_fps.split("/", 1)
-        try:
-            den_f = float(den)
-            if den_f > 0:
-                fps = float(num) / den_f
-        except ValueError:
-            pass
-    elif r_fps:
-        try:
-            fps = float(r_fps)
-        except ValueError:
-            pass
+    fps = parse_fps_fraction(s.get("r_frame_rate"), default=30.0) or 30.0
     return w, h, duration, max(fps, 1.0)
 
 

@@ -1,5 +1,4 @@
 """B244621 regression: semantic admissibility, localized windows and render audit."""
-import math
 import tempfile
 import unittest
 from pathlib import Path
@@ -13,7 +12,7 @@ from scripts.gap_analyzer import (
     evaluate_contract_match,
     generate_capture_task_sheet,
 )
-from scripts.shot_contract import ShotContract, validate_contracts, evaluate_match_cut_transition
+from scripts.shot_contract import ShotContract, validate_contracts
 from scripts.smart_match import enumerate_windows, propose
 from scripts.smart_compose import compose
 from scripts.smart_schema import fingerprint_render_plan

@@ -19,11 +19,6 @@ from scripts import visual_tagger
 from scripts.visual_tagger import (
     FRAMING_CLASSES,
     MOTION_LEVELS,
-    analyze_color_palette,
-    classify_color_mood,
-    classify_framing,
-    compute_image_stats,
-    compute_motion,
     deduplicate_tags,
     enrich_material_index,
     normalize_tag,
@@ -325,7 +320,7 @@ class TestVisualTagger(unittest.TestCase):
         }
         Path(index_path).write_text(json.dumps(original_doc, indent=2), encoding="utf-8")
 
-        enriched = enrich_material_index(index_path, output_path=enriched_path)
+        enrich_material_index(index_path, output_path=enriched_path)
 
         # Original file untouched when output_path is separate
         reloaded_orig = json.loads(Path(index_path).read_text(encoding="utf-8"))

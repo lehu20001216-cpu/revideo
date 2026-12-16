@@ -5,7 +5,15 @@
 镜头长度 = end - start 帧，照搬参考片，转场需要的重叠帧自动向后延长/克隆补齐，总帧数与切点绝不漂移。
 音乐优先 --music（默认 offset 0），其次 music.song + song_offset，最后 events.ref 原声（默认 offset 0）；--offset 覆盖起点。
 支持双模渲染：复刻模式严格核验音画对齐；原创模式支持 audio.mode="none" 无音轨直接渲染。"""
-import argparse, atexit, json, math, os, re, shutil, subprocess, tempfile
+import argparse
+import atexit
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
 from pathlib import Path
@@ -252,9 +260,11 @@ def audio_duration(stream, fmt):
 
 
 def probe(path, count=False):
-    return json.loads(subprocess.check_output([
-        'ffprobe', '-v', 'error', *(['-count_frames'] if count else []),
-        '-show_streams', '-show_format', '-of', 'json', str(path)]))
+    try:
+        from scripts.media_probe import probe_streams_and_format
+    except ImportError:
+        from media_probe import probe_streams_and_format
+    return probe_streams_and_format(path, count_frames=count)
 
 
 def validate_smart_approval(ev):
@@ -278,7 +288,7 @@ def validate_smart_approval(ev):
         validate_smart_workflow(sw)
         if sw.get('status') != 'approved':
             raise ValueError('SMART_WORKFLOW_NOT_APPROVED')
-        
+
         expected = fingerprint_render_plan(ev)
         if sw.get('approval_sha256') != expected:
             raise ValueError('SMART_WORKFLOW_APPROVAL_STALE')
@@ -315,14 +325,17 @@ def validate_timeline(ev):
     # 旧版没有 contracts 的人工时间轴保持兼容。
     if "contracts" in ev:
         try:
-            from scripts.shot_contract import ShotContract, validate_contracts
+            from scripts.shot_contract import preflight_contracts
         except ImportError:
-            from shot_contract import ShotContract, validate_contracts
-        contracts = [
-            c if isinstance(c, ShotContract) else ShotContract.from_dict(c)
-            for c in ev["contracts"]
-        ]
-        validate_contracts(contracts, fps=fps, shots=shots)
+            from shot_contract import preflight_contracts
+        preflight_contracts(
+            ev["contracts"],
+            fps=fps,
+            shots=shots,
+            required=True,
+            required_message="契约列表不能为空",
+            error_cls=ValueError,
+        )
         if not ev.get("smart_workflow"):
             raise ValueError("SMART_WORKFLOW_NOT_APPROVED: 带契约的计划不得绕过审批")
         audit = ev.get("contract_audit") or {}
@@ -866,7 +879,8 @@ def render_single_pass(
     if dur is None:
         dur = ev['frames'] / fps
     if resolve_fn is None:
-        resolve_fn = lambda p: str(Path(p).resolve())
+        def resolve_fn(p):
+            return str(Path(p).resolve())
     if in_trans is None:
         in_trans = [(None, 0)] * len(shots)
 
@@ -1158,8 +1172,10 @@ def _render_chains_multi_stage(chains, raw_parts, shots, in_trans, fr, tmp, max_
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('events'); ap.add_argument('out')
-    ap.add_argument('--music'); ap.add_argument('--offset', type=float)
+    ap.add_argument('events')
+    ap.add_argument('out')
+    ap.add_argument('--music')
+    ap.add_argument('--offset', type=float)
     ap.add_argument('--keep-temp', action='store_true', help='保留 ffv1 中间文件（排查用）')
     ap.add_argument('--transition', help='全局默认转场，如 fade:6 或 wipeleft:4（shots[i].transition 可单独覆盖）')
     ap.add_argument('--smart-reframe', action='store_true', help='当素材宽高比与输出尺寸不同时启用 smart_reframe 智能重构图')

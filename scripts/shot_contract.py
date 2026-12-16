@@ -8,7 +8,10 @@ import json
 import math
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence, Type
+
+WINDOW_BASE_WEIGHT: float = 0.45
+WINDOW_CONTRACT_WEIGHT: float = 0.55
 
 
 @dataclass
@@ -110,6 +113,46 @@ def validate_contracts(
                 raise ValueError(f"镜头 #{c.id} 与时间轴编号或边界不一致")
         prev_end = c.end_frame
     return True
+
+
+def parse_contracts(raw_contracts: Sequence[Any]) -> List[ShotContract]:
+    """Normalize a sequence of ShotContract instances or dicts into ShotContract objects."""
+    return [
+        c if isinstance(c, ShotContract) else ShotContract.from_dict(c)
+        for c in raw_contracts
+    ]
+
+
+def preflight_contracts(
+    raw_contracts: Optional[Sequence[Any]],
+    *,
+    fps: Optional[float] = None,
+    shots: Optional[List[Dict[str, Any]]] = None,
+    required: bool = False,
+    required_message: str = "CONTRACTS_REQUIRED: 缺少镜头契约",
+    error_cls: Type[Exception] = ValueError,
+) -> List[ShotContract]:
+    """Shared contract preflight: enforce presence when required, parse, and validate."""
+    if not raw_contracts:
+        if required:
+            raise error_cls(required_message)
+        return []
+    parsed = parse_contracts(raw_contracts)
+    validate_contracts(parsed, fps=fps, shots=shots)
+    return parsed
+
+
+def blend_contract_window_score(
+    base_score: float,
+    contract_score: Optional[float] = None,
+    *,
+    contract_passed: bool = True,
+) -> float:
+    """Canonical 0.45/0.55 blending of visual/rhythm base score and contract score."""
+    if contract_score is None or not contract_passed:
+        return base_score
+    return round(base_score * WINDOW_BASE_WEIGHT + float(contract_score) * WINDOW_CONTRACT_WEIGHT, 3)
+
 
 def evaluate_match_cut_transition(
     previous_window: Optional[Dict[str, Any]],

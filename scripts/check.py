@@ -12,7 +12,12 @@
   python tools/revideo/check.py anchors ...                       动作阶段帧差，见 anchors.py
   python tools/revideo/check.py scorecard <score.json> [--baseline]  盲审评分表，见 scorecard.py
   python tools/revideo/check.py loudness <ref.mp4> <out.mp4>      I/Peak/ΔI，不预设阈值"""
-import argparse, json, os, re, subprocess, sys
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
 from fractions import Fraction
 
 import numpy as np
@@ -34,7 +39,8 @@ def match(found, gold, tol=1):
     for g in sorted(gold):
         j = next((k for k, f in enumerate(fs) if not used[k] and g - tol <= f <= g + tol), None)
         if j is not None:
-            used[j] = True; hit.append(g)
+            used[j] = True
+            hit.append(g)
     return hit, [f for f, u in zip(fs, used) if not u]
 
 
@@ -82,10 +88,15 @@ def score(ev_path, key):
 
 def _video_timing(path):
     """读取视频流帧数、CFR 帧率与时间基；缺失或损坏时抛出异常。"""
-    stream = json.loads(subprocess.check_output([
-        'ffprobe', '-v', 'error', '-count_frames', '-select_streams', 'v:0',
-        '-show_entries', 'stream=nb_read_frames,avg_frame_rate,r_frame_rate,time_base,duration',
-        '-of', 'json', path], stderr=subprocess.PIPE))['streams'][0]
+    try:
+        from scripts.media_probe import probe_video_stream
+    except ImportError:
+        from media_probe import probe_video_stream
+    stream = probe_video_stream(
+        path,
+        entries='stream=nb_read_frames,avg_frame_rate,r_frame_rate,time_base,duration',
+        count_frames=True,
+    )['streams'][0]
     dur = float(stream['duration']) if stream.get('duration') is not None else None
     return (int(stream['nb_read_frames']), Fraction(stream['avg_frame_rate']),
             Fraction(stream['r_frame_rate']), Fraction(stream['time_base']), dur)

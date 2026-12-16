@@ -1,7 +1,6 @@
 """Reference-review contracts, real report replay and CLI integration (no model calls)."""
 import contextlib
 from copy import deepcopy
-import importlib.util
 import io
 import json
 from pathlib import Path
@@ -10,16 +9,13 @@ import sys
 import tempfile
 import unittest
 
-ROOT = Path(__file__).resolve().parent.parent / 'scripts'
-REPO = Path(__file__).resolve().parent.parent
-PROJECT = Path(__file__).resolve().parent.parent
-ROOT = Path(__file__).resolve().parent.parent / 'scripts'
-REPO = Path(__file__).resolve().parent.parent
-PROJECT = Path(__file__).resolve().parent.parent
-spec = importlib.util.spec_from_file_location('reference_review', ROOT / 'reference_review.py')
-assert spec is not None and spec.loader is not None
-rr = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(rr)
+try:
+    from tools._common import REPO_ROOT as REPO, SCRIPTS_ROOT as ROOT, load_script_module as load
+except ImportError:
+    from _common import REPO_ROOT as REPO, SCRIPTS_ROOT as ROOT, load_script_module as load
+
+PROJECT = REPO
+rr = load('reference_review')
 
 
 class ReferenceReviewTests(unittest.TestCase):

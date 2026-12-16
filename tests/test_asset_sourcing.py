@@ -32,7 +32,7 @@ from scripts.material_index import (
     merge_assets_into_index,
 )
 from scripts.shot_contract import ShotContract
-from scripts.smart_match import enumerate_windows, score_candidate
+from scripts.smart_match import score_candidate
 from scripts.smart_reference import derive_targets
 from scripts.smart_schema import fingerprint_render_plan
 from scripts.smart_workflow import approve, run_smart_workflow

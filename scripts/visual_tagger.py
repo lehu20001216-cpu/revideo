@@ -12,7 +12,6 @@ from __future__ import annotations
 import argparse
 import copy
 import json
-import os
 import re
 import subprocess
 import sys
@@ -221,16 +220,14 @@ def _load_image_rgb(path: str) -> Tuple[np.ndarray, str]:
 
 def _probe_video_ffprobe(path: str) -> Dict[str, Any]:
     """Probe video width, height, fps, and duration using ffprobe."""
-    cmd = [
-        "ffprobe",
-        "-v", "error",
-        "-select_streams", "v:0",
-        "-show_entries", "stream=width,height,r_frame_rate,duration,nb_frames:format=duration",
-        "-of", "json",
+    try:
+        from scripts.media_probe import parse_fps_fraction, probe_video_stream
+    except ImportError:
+        from media_probe import parse_fps_fraction, probe_video_stream
+    meta = probe_video_stream(
         path,
-    ]
-    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
-    meta = json.loads(res.stdout)
+        entries="stream=width,height,r_frame_rate,duration,nb_frames:format=duration",
+    )
     streams = meta.get("streams", [])
     if not streams:
         raise RuntimeError(f"No video stream found in '{path}'")
@@ -238,20 +235,7 @@ def _probe_video_ffprobe(path: str) -> Dict[str, Any]:
     fmt = meta.get("format", {})
     width = int(s.get("width") or 0)
     height = int(s.get("height") or 0)
-    fps_str = str(s.get("r_frame_rate") or "0/1")
-    fps = 0.0
-    if "/" in fps_str:
-        num, den = fps_str.split("/", 1)
-        try:
-            den_f = float(den)
-            fps = float(num) / den_f if den_f > 0 else 0.0
-        except ValueError:
-            fps = 0.0
-    else:
-        try:
-            fps = float(fps_str)
-        except ValueError:
-            fps = 0.0
+    fps = parse_fps_fraction(s.get("r_frame_rate"), default=0.0) or 0.0
     dur_raw = s.get("duration") or fmt.get("duration")
     try:
         duration_s = float(dur_raw) if dur_raw is not None else 0.0

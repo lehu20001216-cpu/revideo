@@ -17,14 +17,14 @@ def fingerprint_render_plan(doc: Dict[str, Any]) -> str:
     clean_doc = copy.deepcopy(doc)
     if "smart_workflow" in clean_doc:
         del clean_doc["smart_workflow"]
-    
+
     canonical_bytes = json.dumps(
         clean_doc,
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=False
     ).encode("utf-8")
-    
+
     return hashlib.sha256(canonical_bytes).hexdigest()
 
 
@@ -32,11 +32,11 @@ def validate_smart_workflow(sw: Dict[str, Any]) -> None:
     """验证 smart_workflow 对象契约及版本。"""
     if not isinstance(sw, dict):
         raise ValueError("smart_workflow must be a dictionary")
-    
+
     ver = sw.get("schema_version")
     if ver != CURRENT_SCHEMA_VERSION:
         raise ValueError(f"Unsupported schema_version: {ver}, expected: {CURRENT_SCHEMA_VERSION}")
-    
+
     status = sw.get("status")
     allowed_statuses = {"proposed", "in_review", "approved"}
     if status not in allowed_statuses:
@@ -47,40 +47,40 @@ def validate_source_events(events: Dict[str, Any]) -> None:
     """验证源事件表结构与参考切点合法性。原事件表不可原地突变。"""
     if not isinstance(events, dict):
         raise ValueError("Events must be a dictionary")
-    
+
     if "shots" not in events or not isinstance(events["shots"], list):
         raise ValueError("Events must contain a 'shots' list")
-    
+
     shots = events["shots"]
     if not shots:
         raise ValueError("'shots' cannot be empty")
-    
+
     expected_start = 0
     total_frames = events.get("frames")
-    
+
     for idx, shot in enumerate(shots):
         if not isinstance(shot, dict):
             raise ValueError(f"Shot at index {idx} must be a dictionary")
-        
+
         start = shot.get("start")
         end = shot.get("end")
-        
+
         if start is None or end is None:
             raise ValueError(f"Shot {idx} must define 'start' and 'end'")
-        
+
         if start < 0 or end <= start:
             raise ValueError(f"Shot {idx} has invalid boundaries: start={start}, end={end}")
-        
+
         # 必须连续无缝且不得篡改
         if start != expected_start:
             raise ValueError(
                 f"Shot {idx} boundary mismatch: expected start {expected_start}, got {start}"
             )
         expected_start = end
-        
+
     if total_frames is not None and expected_start != total_frames:
         raise ValueError(f"Total shots boundary ({expected_start}) does not match declared frames ({total_frames})")
-    
+
     if "smart_workflow" in events:
         validate_smart_workflow(events["smart_workflow"])
 
@@ -135,7 +135,7 @@ def validate_decisions(
     shots = source_events.get("shots", [])
     shot_ids = {s["id"] for s in shots}
     dec_list = decisions.get("decisions", [])
-    
+
     seen_shots = set()
     slot_cands_map = {
         s["shot_id"]: {c["candidate_id"]: c for c in s.get("candidates", [])}
@@ -172,12 +172,12 @@ def validate_decisions(
         chosen_cand = shot_cands[cand_id]
         cand_path = chosen_cand.get("path")
         cand_fp = chosen_cand.get("source_fingerprint")
-        
+
         # 1. 检查候选指纹与索引一致性
         if cand_path in asset_fp_map and cand_fp:
             if asset_fp_map[cand_path] != cand_fp:
                 raise ValueError(f"Source asset {cand_path} fingerprint mismatch with index")
-                
+
         # 2. 若物理文件存在，计算当前实际指纹严格比对
         if cand_path and Path(cand_path).exists():
             from scripts.material_index import compute_source_fingerprint

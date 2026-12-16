@@ -151,7 +151,7 @@ def _extract_window_features_fast(prepared: Dict[str, Any], lo: int, hi: int) ->
         win = prepared["sorted_frames"][lo:hi]
         lums = [f["luminance"] for f in win if "luminance" in f]
         motions = [f["motion"] for f in win if "motion" in f]
-        energy_curve = [round(l * m * 2.0, 3) for l, m in zip(lums, motions)][:16]
+        energy_curve = [round(lum * m * 2.0, 3) for lum, m in zip(lums, motions)][:16]
 
     return {
         "motion_intensity": round(avg_motion, 3),
@@ -627,7 +627,7 @@ def score_transition(prev_cand: Optional[Dict[str, Any]], cur_cand: Dict[str, An
     """评估相邻镜头间的动向连续性与重复惩罚。"""
     if not prev_cand:
         return 1.0
-    
+
     # 强烈惩罚相邻镜头重复使用同一素材
     if prev_cand.get("asset_id") == cur_cand.get("asset_id") or prev_cand.get("path") == cur_cand.get("path"):
         return 0.25
@@ -647,7 +647,7 @@ def propose(
     contract_threshold: float = 0.60,
 ) -> Dict[str, Any]:
     """契约优先的逐镜候选列表。没有契约的旧工作流保持兼容。"""
-    from scripts.shot_contract import ShotContract, validate_contracts
+    from scripts.shot_contract import blend_contract_window_score, preflight_contracts
     from scripts.gap_analyzer import (
         MaterialDeficitError, analyze_material_gaps, evaluate_contract_match
     )
@@ -660,17 +660,16 @@ def propose(
         raise ValueError("top_k must be a positive integer")
 
     raw_contracts = events.get("contracts")
-    if ("contracts" in events and not raw_contracts) or (
-        events.get("contract_required") and not raw_contracts
-    ):
-        raise MaterialDeficitError("CONTRACTS_REQUIRED: 叙事候选生成缺少契约")
-    contracts = []
-    if raw_contracts:
-        contracts = [
-            item if isinstance(item, ShotContract) else ShotContract.from_dict(item)
-            for item in raw_contracts
-        ]
-        validate_contracts(contracts, fps=fps, shots=shots)
+    contracts_required = ("contracts" in events) or bool(events.get("contract_required"))
+    contracts = preflight_contracts(
+        raw_contracts,
+        fps=fps,
+        shots=shots,
+        required=contracts_required,
+        required_message="CONTRACTS_REQUIRED: 叙事候选生成缺少契约",
+        error_cls=MaterialDeficitError,
+    )
+    if contracts:
         gap_report = analyze_material_gaps(contracts, index, threshold=contract_threshold)
         if gap_report["status"] != "PASSED":
             raise MaterialDeficitError(
@@ -719,9 +718,9 @@ def propose(
                     if ev_match["status"] != "PASS":
                         continue
                 base = _score_candidate_parsed(parsed_target, window)
-                final_sc = (
-                    round(base * 0.45 + ev_match["score"] * 0.55, 3)
-                    if contract else base
+                final_sc = blend_contract_window_score(
+                    base,
+                    ev_match["score"] if (contract and ev_match is not None) else None,
                 )
                 scored_items.append((
                     -final_sc,

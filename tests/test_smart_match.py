@@ -70,7 +70,7 @@ class TestSmartMatch(unittest.TestCase):
 
     def test_window_feature_cache_and_direction_schema(self):
         """验证 F-009 窗口特征缓存与 F-010 运动方向契约一致性。"""
-        from scripts.smart_match import enumerate_windows, score_candidate, clear_window_feature_cache, _WINDOW_FEATURE_CACHE
+        from scripts.smart_match import score_candidate, clear_window_feature_cache, _WINDOW_FEATURE_CACHE
         clear_window_feature_cache()
 
         asset = {
@@ -111,7 +111,7 @@ class TestSmartMatch(unittest.TestCase):
     def test_cache_isolation_on_empty_fingerprint_and_resampling(self):
         """验证 F-011：空指纹素材隔离、采样版本失效与真实调用断言。"""
         from unittest.mock import patch
-        from scripts.smart_match import enumerate_windows, clear_window_feature_cache
+        from scripts.smart_match import clear_window_feature_cache
         clear_window_feature_cache()
 
         # 素材A：空指纹，运动向右
@@ -166,7 +166,7 @@ class TestSmartMatch(unittest.TestCase):
     def test_cache_invalidates_on_middle_frame_mutation(self):
         """验证 F-011：首末时间相同、但中间帧发生变化时，采样指纹更新并使旧缓存失效。"""
         from unittest.mock import patch
-        from scripts.smart_match import enumerate_windows, clear_window_feature_cache
+        from scripts.smart_match import clear_window_feature_cache
         clear_window_feature_cache()
 
         asset_initial = {

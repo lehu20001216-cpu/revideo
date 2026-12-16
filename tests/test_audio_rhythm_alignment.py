@@ -4,7 +4,6 @@
 """
 import copy
 from fractions import Fraction
-import math
 from pathlib import Path
 import subprocess
 import tempfile

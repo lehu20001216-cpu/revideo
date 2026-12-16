@@ -1159,62 +1159,29 @@ def _find_shot_index(shots: Sequence[Dict[str, Any]], shot_id: Union[str, int]) 
 
 def _has_audio_stream(media_path: Optional[Union[str, Path]]) -> bool:
     """Return True if `media_path` exists and contains at least one audio stream (via ffprobe)."""
-    if not media_path or shutil.which("ffprobe") is None:
+    if not media_path:
         return False
     p = Path(media_path)
     if not p.is_file() or _is_image_file(p):
         return False
     try:
-        res = subprocess.run(
-            [
-                "ffprobe",
-                "-v",
-                "error",
-                "-select_streams",
-                "a",
-                "-show_entries",
-                "stream=codec_type",
-                "-of",
-                "csv=p=0",
-                str(p),
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            check=False,
-        )
-        return res.returncode == 0 and "audio" in (res.stdout or "")
-    except OSError:
-        return False
+        from scripts.media_probe import has_audio_stream
+    except ImportError:
+        from media_probe import has_audio_stream
+    return bool(has_audio_stream(p))
 
 
 def _probe_media_duration(media_path: Union[str, Path], default: float = 1.0) -> float:
     """Return media duration in seconds using ffprobe, falling back to OpenCV frame count / fps."""
     p = Path(media_path)
-    if shutil.which("ffprobe") is not None and p.is_file():
+    if p.is_file():
         try:
-            res = subprocess.run(
-                [
-                    "ffprobe",
-                    "-v",
-                    "error",
-                    "-show_entries",
-                    "format=duration",
-                    "-of",
-                    "csv=p=0",
-                    str(p),
-                ],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                check=False,
-            )
-            if res.returncode == 0:
-                val = float((res.stdout or "").strip().splitlines()[0])
-                if val > 0 and np.isfinite(val):
-                    return val
-        except (OSError, ValueError, IndexError):
-            pass
+            from scripts.media_probe import probe_duration
+        except ImportError:
+            from media_probe import probe_duration
+        val = probe_duration(p)
+        if val is not None:
+            return val
 
     cap = cv2.VideoCapture(str(p))
     if cap.isOpened():
@@ -2047,7 +2014,6 @@ def reassemble_segments(
 
     seg_has_audio = [_has_audio_stream(p) for p in resolved_paths] if (preserve_audio and ext_audio_path is None) else [False] * len(resolved_paths)
     any_seg_audio = any(seg_has_audio)
-    all_seg_audio = all(seg_has_audio) and any_seg_audio
 
     backend_norm = backend.lower().strip()
     if backend_norm == "ffmpeg":

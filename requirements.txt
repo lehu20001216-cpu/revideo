@@ -1,0 +1,5 @@
+# Core runtime & test dependencies (compatible with Python 3.11 and 3.12)
+numpy==2.2.6
+opencv-python-headless==4.11.0.86
+pillow==11.3.0
+scipy==1.15.3

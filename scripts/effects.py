@@ -445,10 +445,14 @@ def extract_shot_effects(frames, shots=None, fps=30.0):
 
 def _probe_video_meta(path):
     """单次 ffprobe 读取视频宽高与估算总帧数。"""
-    info = json.loads(subprocess.check_output([
-        'ffprobe', '-v', 'error', '-select_streams', 'v:0',
-        '-show_entries', 'stream=width,height,nb_frames,duration,r_frame_rate:format=duration',
-        '-of', 'json', str(path)]))
+    try:
+        from scripts.media_probe import parse_fps_fraction, probe_video_stream
+    except ImportError:
+        from media_probe import parse_fps_fraction, probe_video_stream
+    info = probe_video_stream(
+        path,
+        entries='stream=width,height,nb_frames,duration,r_frame_rate:format=duration',
+    )
     stream = info['streams'][0]
     w, h = int(stream['width']), int(stream['height'])
     est_frames = 0
@@ -457,17 +461,12 @@ def _probe_video_meta(path):
         est_frames = int(raw_nb)
     else:
         dur_raw = stream.get('duration') or info.get('format', {}).get('duration')
-        fps_raw = stream.get('r_frame_rate', '')
+        fps_val = parse_fps_fraction(stream.get('r_frame_rate'))
         try:
             dur_val = float(dur_raw)
-            if '/' in str(fps_raw):
-                num, den = str(fps_raw).split('/', 1)
-                fps_val = float(num) / float(den)
-            else:
-                fps_val = float(fps_raw)
-            if math.isfinite(dur_val) and dur_val > 0 and math.isfinite(fps_val) and fps_val > 0:
+            if math.isfinite(dur_val) and dur_val > 0 and fps_val is not None:
                 est_frames = max(1, int(round(dur_val * fps_val)))
-        except (TypeError, ValueError, ZeroDivisionError):
+        except (TypeError, ValueError):
             est_frames = 0
     return {'width': w, 'height': h, 'est_frames': est_frames}
 
@@ -587,7 +586,7 @@ def detail(path, start, k, m=12):
 def cmd_energy(events, ref, out, svg, ref_start=0):
     """逐镜能量曲线：参考片和成片每镜的亮度、运动量，加手填的景别和 drum_env，画进一张 SVG。亮度或运动量和参考片的逐镜相关 ≤ 0 算 FAIL。
     镜头帧号按成片（从 0 起）算，参考片从 ref_start 读。景别读 shots[].scale / scale_ref（1 远 2 全 3 中 4 近 5 特），没填就空着。"""
-    import json, cv2
+    import cv2
     with open(events, encoding='utf-8') as stream:
         ev = json.load(stream)
     shots = ev.get('shots', [])
@@ -627,7 +626,8 @@ def cmd_energy(events, ref, out, svg, ref_start=0):
         vals = [v for v in list(a) + list(b or []) if v is not None]
         note = '未填' if not vals else ''
         lo, hi = (min(vals), max(vals)) if vals else (0, 1)
-        y = lambda v: ph * k + ph - 15 - (v - lo) / max(hi - lo, 1e-6) * (ph - 35)
+        def y(v):
+            return ph * k + ph - 15 - (v - lo) / max(hi - lo, 1e-6) * (ph - 35)
         if b and all(v is not None for v in list(a) + list(b)):
             # 两个样本也能判方向；不足两个或常量序列无法证明正相关。
             c = np.corrcoef(a, b)[0, 1] if n > 1 and np.std(a) > 0 and np.std(b) > 0 else float('nan')

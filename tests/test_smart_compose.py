@@ -1,7 +1,5 @@
-import copy
 import unittest
 from scripts.smart_compose import compose
-from scripts.smart_timeline import generate_original_timeline
 
 
 class TestSmartCompose(unittest.TestCase):

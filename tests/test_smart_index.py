@@ -3,12 +3,9 @@ import shutil
 import subprocess
 import tempfile
 import unittest
-from pathlib import Path
 from scripts.material_index import (
-    discover_assets,
     probe_asset,
     sample_asset,
-    extract_features,
     build_index,
     load_index,
     compute_source_fingerprint,
@@ -72,7 +69,7 @@ class TestSmartIndex(unittest.TestCase):
         # 验证真实运动区分能力：静态片 motion 极低，动态测试源 motion 显著
         static_frames = sample_asset(self.black_clip, sample_fps=5)
         moving_frames = sample_asset(self.moving_clip, sample_fps=5)
-        
+
         static_motion = sum(f["motion"] for f in static_frames) / len(static_frames)
         moving_motion = sum(f["motion"] for f in moving_frames) / len(moving_frames)
         self.assertLess(static_motion, 0.02)
@@ -101,7 +98,7 @@ class TestSmartIndex(unittest.TestCase):
     def test_build_and_load_index_persists_sampled_frames(self):
         # 验证 F-009：采样帧结构必须完整持久化至 index.json
         index_file = os.path.join(self.tmp_dir, "index_with_frames.json")
-        doc = build_index([self.tmp_dir], index_file)
+        build_index([self.tmp_dir], index_file)
         loaded = load_index(index_file)
         for asset in loaded["assets"]:
             if asset.get("valid"):

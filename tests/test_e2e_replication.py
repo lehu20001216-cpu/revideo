@@ -8,7 +8,6 @@
 """
 
 import json
-import os
 import shutil
 import subprocess
 import sys
@@ -22,7 +21,6 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = REPO_ROOT / "scripts"
 
 from scripts import check as revideo_check
-from scripts import scorecard as revideo_scorecard
 from scripts.gap_analyzer import MaterialDeficitError, analyze_material_gaps
 from scripts.material_index import build_index
 from scripts.shot_contract import ShotContract

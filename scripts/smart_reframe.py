@@ -1104,28 +1104,11 @@ def _render_video_opencv(
 
 def _has_audio_stream(media_path: Path) -> Optional[bool]:
     """Return True/False if ffprobe detects an audio stream, or None if ffprobe is unavailable."""
-    ffprobe_bin = shutil.which("ffprobe")
-    if not ffprobe_bin:
-        return None
     try:
-        proc = subprocess.run(
-            [
-                ffprobe_bin,
-                "-v", "error",
-                "-select_streams", "a:0",
-                "-show_entries", "stream=codec_type",
-                "-of", "csv=p=0",
-                str(media_path),
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-    except OSError:
-        return None
-    if proc.returncode != 0:
-        return None
-    return bool(proc.stdout.strip())
+        from scripts.media_probe import has_audio_stream
+    except ImportError:
+        from media_probe import has_audio_stream
+    return has_audio_stream(media_path)
 
 
 def _remux_audio_from_source(input_path: Path, video_path: Path) -> bool:
@@ -1436,7 +1419,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
         else:
             plan = loaded_plan or analyze_video_reframe(
-                in_p := in_path,
+                in_path,
                 aspect=args.aspect,
                 target_size=target_size,
                 sample_stride=args.sample_stride,
