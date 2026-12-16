@@ -118,38 +118,75 @@ def normalize_vfr_to_cfr(src, out_path, target_fps=None):
         return out_str
 
     fps_str = _choose_target_cfr(s.get('r_frame_rate'), s.get('avg_frame_rate'), target_fps=target_fps)
+    timescale = max(1000, int(round(float(Fraction(fps_str)) * 1000)))
     out_dir = os.path.dirname(out_str) or '.'
     os.makedirs(out_dir, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=out_dir, prefix='.norm_cfr_', suffix='.mp4')
     os.close(fd)
+    tmp_aligned = None
     try:
         has_audio = _has_audio_stream(src_str)
         cmd = [
             'ffmpeg', '-v', 'error', '-y',
             '-i', src_str,
             '-map', '0:v:0',
+            '-vf', f'fps={fps_str},setpts=PTS-STARTPTS',
             '-fps_mode', 'cfr', '-r', fps_str,
+            '-video_track_timescale', str(timescale),
             '-c:v', 'libx264', '-crf', '14', '-pix_fmt', 'yuv420p',
         ]
         if has_audio:
             cmd.extend([
                 '-map', '0:a:0',
-                '-af', 'aresample=async=1:first_pts=0',
+                '-af', 'aresample=async=1:first_pts=0,apad',
                 '-c:a', 'aac', '-b:a', '192k',
+                '-shortest',
             ])
         else:
             cmd.append('-an')
         cmd.append(tmp_name)
         subprocess.run(cmd, check=True)
-        # 核验输出确实为精确 CFR
-        out_s = _probe_video_stream(tmp_name)
-        if out_s.get('r_frame_rate') != out_s.get('avg_frame_rate'):
+        # 核验输出确实为精确 CFR 且音视频时长对齐（<= 25ms）
+        probe_doc = json.loads(subprocess.check_output([
+            'ffprobe', '-v', 'error', '-show_streams', '-of', 'json', tmp_name,
+        ]))
+        streams = probe_doc.get('streams') or []
+        out_s = next((st for st in streams if st.get('codec_type') == 'video'), None)
+        if out_s is None or out_s.get('r_frame_rate') != out_s.get('avg_frame_rate'):
             raise RuntimeError(
-                f"VFR 规范化后仍非 CFR: {out_s.get('r_frame_rate')} vs {out_s.get('avg_frame_rate')}"
+                f"VFR 规范化后仍非 CFR: {out_s.get('r_frame_rate') if out_s else None} vs "
+                f"{out_s.get('avg_frame_rate') if out_s else None}"
             )
+        if has_audio:
+            out_a = next((st for st in streams if st.get('codec_type') == 'audio'), None)
+            v_dur = float(out_s['duration']) if out_s.get('duration') is not None else None
+            a_dur = float(out_a['duration']) if (out_a and out_a.get('duration') is not None) else None
+            if v_dur is not None and (a_dur is None or abs(a_dur - v_dur) * 1000.0 > 25.0):
+                fd2, tmp_aligned = tempfile.mkstemp(dir=out_dir, prefix='.norm_cfr_av_', suffix='.mp4')
+                os.close(fd2)
+                subprocess.run([
+                    'ffmpeg', '-v', 'error', '-y',
+                    '-i', tmp_name,
+                    '-i', src_str,
+                    '-map', '0:v:0', '-c:v', 'copy',
+                    '-video_track_timescale', str(timescale),
+                    '-map', '1:a:0',
+                    '-af', f'aresample=async=1:first_pts=0,apad,atrim=0:{v_dur:.6f},asetpts=PTS-STARTPTS',
+                    '-c:a', 'aac', '-b:a', '192k',
+                    tmp_aligned,
+                ], check=True)
+                os.replace(tmp_aligned, tmp_name)
+                tmp_aligned = None
+                out_s2 = _probe_video_stream(tmp_name)
+                if out_s2.get('r_frame_rate') != out_s2.get('avg_frame_rate'):
+                    raise RuntimeError(
+                        f"VFR 音频对齐重封装后非 CFR: {out_s2.get('r_frame_rate')} vs {out_s2.get('avg_frame_rate')}"
+                    )
         os.replace(tmp_name, out_str)
         return out_str
     except Exception:
+        if tmp_aligned and os.path.exists(tmp_aligned):
+            os.unlink(tmp_aligned)
         if os.path.exists(tmp_name):
             os.unlink(tmp_name)
         raise

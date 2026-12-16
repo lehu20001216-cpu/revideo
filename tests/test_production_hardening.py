@@ -133,12 +133,14 @@ def _make_textured_image(
 
 def _make_vfr_screen_recording(out_path: Path) -> Path:
     """Create a genuine VFR MP4 (r_frame_rate != avg_frame_rate) with audio."""
-    # Use -fps_mode vfr with non-linear setpts so packet timestamps are genuinely variable-rate
+    # Use -fps_mode vfr with a strictly monotonic VFR setpts expression:
+    # f(t) = 1.12*t + 0.05*sin(2*pi*t) has f'(t) = 1.12 + 0.1*pi*cos(2*pi*t) >= 0.805 > 0 everywhere,
+    # guaranteeing strictly increasing PTS on FFmpeg 6.x-8.x while keeping r_frame_rate != avg_frame_rate.
     cmd = [
         "ffmpeg", "-v", "error", "-y",
         "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30:duration=2.0",
         "-f", "lavfi", "-i", "sine=frequency=520:sample_rate=44100:duration=2.0",
-        "-vf", "setpts='PTS*(1+0.35*sin(2*PI*T))'",
+        "-vf", "setpts='(T*1.12 + 0.05*sin(2*PI*T))/TB'",
         "-fps_mode", "vfr",
         "-video_track_timescale", "1000",
         "-c:v", "libx264", "-crf", "20", "-pix_fmt", "yuv420p",
