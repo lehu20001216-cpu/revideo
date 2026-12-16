@@ -490,6 +490,9 @@ def _maybe_smart_reframe_shot(src, shot, W, H, fr, fps, want_n, is_img, tmp, ref
     return reframed_vid, 0, True
 
 
+DEFAULT_COLOR_GRADE_STRENGTH = 0.6
+
+
 def _apply_color_grade_stage(in_video, out_video, color_cfg, ev, resolve_fn, fr, tmp):
     """后处理自动调色阶段：支持参考视频/图片、ColorProfile JSON 或 .cube 3D LUT，保留原音轨与帧率。"""
     try:
@@ -509,7 +512,7 @@ def _apply_color_grade_stage(in_video, out_video, color_cfg, ev, resolve_fn, fr,
             generate_cube_lut,
         )
 
-    strength = float(color_cfg.get('strength', 0.8))
+    strength = float(color_cfg.get('strength', DEFAULT_COLOR_GRADE_STRENGTH))
     if not math.isfinite(strength) or not (0.0 <= strength <= 1.0):
         raise ValueError(f'color_grade strength 必须在 [0.0, 1.0] 内：{strength!r}')
     preserve_luma = bool(color_cfg.get('preserve_luma', False))
@@ -786,7 +789,7 @@ def _build_inline_color_grade_filter(color_cfg, ev, shots, fps, resolve_fn, tmp)
             generate_cube_lut,
         )
 
-    strength = float(color_cfg.get('strength', 0.8))
+    strength = float(color_cfg.get('strength', DEFAULT_COLOR_GRADE_STRENGTH))
     if not math.isfinite(strength) or not (0.0 <= strength <= 1.0):
         raise ValueError(f'color_grade strength 必须在 [0.0, 1.0] 内：{strength!r}')
     preserve_luma = bool(color_cfg.get('preserve_luma', False))
@@ -1181,7 +1184,7 @@ def main():
     ap.add_argument('--smart-reframe', action='store_true', help='当素材宽高比与输出尺寸不同时启用 smart_reframe 智能重构图')
     ap.add_argument('--color-grade', action='store_true', help='启用自动调色匹配（默认参考 events.ref 或 --reference-color）')
     ap.add_argument('--reference-color', help='调色参考视频/图片、ColorProfile JSON 或 .cube 3D LUT 路径')
-    ap.add_argument('--color-grade-strength', type=float, default=None, help='调色强度 [0.0, 1.0]（默认 0.8）')
+    ap.add_argument('--color-grade-strength', type=float, default=None, help='调色强度 [0.0, 1.0]（默认 0.6）')
     ap.add_argument('--overlays', '--overlay-track', dest='overlays', help='字幕/花字覆盖轨路径（.srt / .ass / .json）')
     ap.add_argument('--render-mode', choices=('single-pass', 'multi-stage', 'auto'), default='auto',
                     help='渲染管线模式：single-pass 单代滤镜图 / multi-stage 多阶段无损中间件 / auto 自动选择（默认 auto）')
