@@ -4,7 +4,6 @@ import shutil
 import subprocess
 import tempfile
 import unittest
-from pathlib import Path
 
 from scripts.smart_inspect import (
     extract_audio_envelope,

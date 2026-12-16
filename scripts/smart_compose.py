@@ -7,7 +7,11 @@ from fractions import Fraction
 from typing import Any, Dict, List, Optional, Tuple
 from scripts.smart_match import enumerate_windows, score_candidate, score_transition
 from scripts.gap_analyzer import MaterialDeficitError, analyze_material_gaps, generate_capture_task_sheet, evaluate_contract_match
-from scripts.shot_contract import ShotContract, validate_contracts, evaluate_match_cut_transition
+from scripts.shot_contract import (
+    blend_contract_window_score,
+    evaluate_match_cut_transition,
+    preflight_contracts,
+)
 
 
 def compose(
@@ -18,7 +22,8 @@ def compose(
     constraints: Optional[Dict[str, Any]] = None,
     preset: str = "default",
     allow_forced_fill: bool = False,
-    task_sheet_out: Optional[str] = None
+    task_sheet_out: Optional[str] = None,
+    allow_degraded: bool = False,
 ) -> Dict[str, Any]:
     """使用真正波束搜索（Beam Search）执行全片镜头全局优化组接。
     考虑单镜审美特征契合度、相邻镜头转场衔接与全局素材重复度惩罚，杜绝局部贪心组接。
@@ -31,7 +36,7 @@ def compose(
         fps = float(Fraction(str(raw_fps)))
     except Exception:
         fps = float(timeline.get("fps", 30.0))
-    
+
     if constraints and "preset" in constraints:
         preset = constraints["preset"]
 
@@ -40,24 +45,28 @@ def compose(
     options = constraints or {}
     has_contract_key = "contracts" in timeline or "contracts" in options
     raw_contracts = timeline.get("contracts") if "contracts" in timeline else options.get("contracts")
-    if not raw_contracts and (
-        has_contract_key or options.get("require_contracts") or timeline.get("contract_required")
+    contracts_required = bool(
+        has_contract_key
+        or options.get("require_contracts")
+        or timeline.get("contract_required")
         or (
             timeline.get("smart_workflow") is not None
             and timeline.get("mode") != "original"
         )
-    ):
-        raise MaterialDeficitError("CONTRACTS_REQUIRED: 智能叙事组接必须提供非空 contracts")
-    parsed_contracts = []
+    )
     threshold = float(options.get("contract_threshold", 0.60))
-    if raw_contracts:
-        parsed_contracts = [
-            c if isinstance(c, ShotContract) else ShotContract.from_dict(c)
-            for c in raw_contracts
-        ]
-        validate_contracts(parsed_contracts, fps=fps, shots=shots)
+    parsed_contracts = preflight_contracts(
+        raw_contracts,
+        fps=fps,
+        shots=shots,
+        required=contracts_required,
+        required_message="CONTRACTS_REQUIRED: 智能叙事组接必须提供非空 contracts",
+        error_cls=MaterialDeficitError,
+    )
+    allow_relaxed = bool(allow_forced_fill or allow_degraded)
+    if parsed_contracts:
         gap_res = analyze_material_gaps(parsed_contracts, index, threshold=threshold)
-        if gap_res["status"] != "PASSED" and not allow_forced_fill:
+        if gap_res["status"] != "PASSED" and not allow_relaxed:
             sheet = Path(task_sheet_out or "capture_task_sheet.md")
             generate_capture_task_sheet(gap_res, sheet)
             raise MaterialDeficitError(
@@ -110,14 +119,16 @@ def compose(
                                     assessment["mismatches"] or assessment["missing"]
                                 ) or assessment["reason"],
                             }
-                        if not allow_forced_fill:
+                        if not allow_relaxed:
                             continue
                 score = score_candidate(shot_target, w, preset=preset)
                 if not math.isfinite(score):
                     continue
-                w["score"] = round(
-                    score * 0.45 + w["contract_score"] * 0.55, 3
-                ) if c and w["contract_status"] == "PASS" else score
+                w["score"] = blend_contract_window_score(
+                    score,
+                    w.get("contract_score") if c else None,
+                    contract_passed=bool(c and w.get("contract_status") == "PASS"),
+                )
                 cands.append(w)
         cands.sort(key=lambda candidate: candidate["score"], reverse=True)
         # 素材间保留多样性，单素材仅取前 3 个窗口。
@@ -171,14 +182,14 @@ def compose(
             prev = path[-1] if path else None
             for c in cands:
                 # 0. 相邻镜头绝对防重复硬门禁
-                if prev and not allow_forced_fill and (prev.get("path") == c.get("path") or prev.get("asset_id") == c.get("asset_id")):
+                if prev and not allow_relaxed and (prev.get("path") == c.get("path") or prev.get("asset_id") == c.get("asset_id")):
                     continue
 
                 # 1. 全局素材使用频次硬门禁：单素材全片复用绝对不超过 2 次
                 used_paths = [p.get("path") for p in path if p is not None]
                 cur_path = c.get("path")
                 use_count = sum(1 for p in used_paths if p == cur_path)
-                if use_count >= 2 and not allow_forced_fill:
+                if use_count >= 2 and not allow_relaxed:
                     continue  # 未授权禁止超限复用
 
                 # Match Cut 属于跨镜头硬约束，不能用高运动能量或场景分数补足。
@@ -186,7 +197,7 @@ def compose(
                     evaluate_match_cut_transition(prev, c, parsed_contracts[t])
                     if parsed_contracts else {"status": "PASS", "reason": "not_required"}
                 )
-                if transition["status"] != "PASS" and not allow_forced_fill:
+                if transition["status"] != "PASS" and not allow_relaxed:
                     continue
                 candidate_for_path = dict(c)
                 candidate_for_path["transition_status"] = transition["status"]
@@ -195,7 +206,7 @@ def compose(
                 # 综合单镜分与转场分
                 trans_score = score_transition(prev, c)
                 step_score = c["score"] * 0.65 + trans_score * 0.35
-                
+
                 # 2. 全局复用递增惩罚
                 if use_count == 1:
                     step_score *= 0.50
@@ -313,7 +324,7 @@ def compose(
         "num_alternatives": len(alternative_compositions),
         "forced_fill_authorized": bool(allow_forced_fill)
     }
-    
+
     # 状态保证为 proposed，杜绝组接自动放行为 approved
     if "smart_workflow" in out_timeline:
         out_timeline["smart_workflow"]["status"] = "proposed"

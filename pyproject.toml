@@ -1,0 +1,15 @@
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+exclude = [
+    ".git",
+    "__pycache__",
+    "handoffs",
+    "out",
+]
+
+[tool.ruff.lint]
+select = ["E", "F", "W"]
+# E501: existing scripts contain long Chinese/filtergraph strings and docstrings.
+# E402: CLI scripts and tests adjust sys.path before importing sibling modules.
+ignore = ["E501", "E402"]

@@ -24,7 +24,7 @@ import sys
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 try:
     from PIL import Image, ImageDraw, ImageFont
@@ -1264,7 +1264,6 @@ def analyze_frame_text_regions(
             sub_gray = gray[y0:y1, x0:x1]
 
             strong_x = (sub_gx >= edge_threshold).astype(np.float32)
-            strong_y = (sub_gy >= edge_threshold).astype(np.float32)
             row_x_density = strong_x.mean(axis=1)
             edge_density = float(strong_x.mean())
             row_peak = float(np.percentile(row_x_density, 90)) if row_x_density.size else 0.0
@@ -1404,7 +1403,7 @@ def _sample_frames_from_media(
                 ffmpeg_bin,
                 "-v", "error",
                 "-i", str(path),
-                "-vf", f"fps=1,scale=iw:ih",
+                "-vf", "fps=1,scale=iw:ih",
                 "-frames:v", str(max(1, int(num_samples))),
                 out_pattern,
             ]

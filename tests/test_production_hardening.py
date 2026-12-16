@@ -15,7 +15,6 @@ Covers:
 from __future__ import annotations
 
 import json
-import os
 import shutil
 import subprocess
 import sys
@@ -131,23 +130,25 @@ def _make_textured_image(
     return out_path
 
 
-def _make_vfr_screen_recording(out_path: Path) -> Path:
+def _make_vfr_screen_recording(out_path: Path, *, audio_duration: float | None = None) -> Path:
     """Create a genuine VFR MP4 (r_frame_rate != avg_frame_rate) with audio."""
     # Use -fps_mode vfr with a strictly monotonic VFR setpts expression:
     # f(t) = 1.12*t + 0.05*sin(2*pi*t) has f'(t) = 1.12 + 0.1*pi*cos(2*pi*t) >= 0.805 > 0 everywhere,
     # guaranteeing strictly increasing PTS on FFmpeg 6.x-8.x while keeping r_frame_rate != avg_frame_rate.
+    a_dur = 2.0 if audio_duration is None else float(audio_duration)
     cmd = [
         "ffmpeg", "-v", "error", "-y",
         "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30:duration=2.0",
-        "-f", "lavfi", "-i", "sine=frequency=520:sample_rate=44100:duration=2.0",
+        "-f", "lavfi", "-i", f"sine=frequency=520:sample_rate=44100:duration={a_dur:.3f}",
         "-vf", "setpts='(T*1.12 + 0.05*sin(2*PI*T))/TB'",
         "-fps_mode", "vfr",
         "-video_track_timescale", "1000",
         "-c:v", "libx264", "-crf", "20", "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k",
-        "-shortest",
-        str(out_path),
     ]
+    if audio_duration is None:
+        cmd.append("-shortest")
+    cmd.append(str(out_path))
     subprocess.run(cmd, check=True)
     return out_path
 
@@ -254,6 +255,44 @@ class TestProductionHardening(unittest.TestCase):
         self.assertEqual(res_rm.returncode, 0, msg=res_rm.stderr + res_rm.stdout)
         inv_rm = revideo_check.invariants(str(vfr_out_mp4), expected_frames=30, expected_fps="30/1")
         self.assertTrue(inv_rm["ok"], msg=f"VFR remake invariants failed: {inv_rm}")
+
+    def test_vfr_normalize_aligns_mismatched_short_and_long_audio_durations(self):
+        # Reproduce the CI A/V drift failure mode locally:
+        # VFR video (~2.17s) with audio deliberately >=150ms shorter (1.75s) and >=150ms longer (2.50s).
+        for label, audio_dur, expect_shorter in [
+            ("short_audio", 1.75, True),
+            ("long_audio", 2.50, False),
+        ]:
+            with self.subTest(case=label):
+                vfr_mp4 = _make_vfr_screen_recording(
+                    self.tmp_dir / f"vfr_{label}.mp4",
+                    audio_duration=audio_dur,
+                )
+                in_inv = revideo_check.invariants(str(vfr_mp4))
+                self.assertFalse(in_inv["is_cfr"], msg=f"Fixture must be VFR: {in_inv}")
+                self.assertIsNotNone(in_inv["video_duration"])
+                self.assertIsNotNone(in_inv["audio_duration"])
+                if expect_shorter:
+                    self.assertGreaterEqual(
+                        in_inv["video_duration"] - in_inv["audio_duration"],
+                        0.15,
+                        msg=f"Fixture audio must be >=150ms shorter than video: {in_inv}",
+                    )
+                else:
+                    self.assertGreaterEqual(
+                        in_inv["audio_duration"] - in_inv["video_duration"],
+                        0.15,
+                        msg=f"Fixture audio must be >=150ms longer than video: {in_inv}",
+                    )
+
+                cfr_mp4 = self.tmp_dir / f"cfr_{label}.mp4"
+                revideo_analyze.normalize_vfr_to_cfr(str(vfr_mp4), str(cfr_mp4), target_fps="30")
+                out_inv = revideo_check.invariants(str(cfr_mp4), expected_fps="30/1", max_av_drift_ms=25.0)
+                self.assertTrue(out_inv["ok"], msg=f"Normalized CFR invariants failed for {label}: {out_inv}")
+                self.assertTrue(out_inv["is_cfr"])
+                self.assertEqual(out_inv["non_monotonic_dts"], 0)
+                self.assertIsNotNone(out_inv["av_drift_ms"])
+                self.assertLess(out_inv["av_drift_ms"], 25.0)
 
     # ------------------------------------------------------------------
     # 2. Retrieval A/B Regression: OOV Semantic + Strict Payload Hard-Filtering

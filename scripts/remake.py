@@ -5,7 +5,15 @@
 镜头长度 = end - start 帧，照搬参考片，转场需要的重叠帧自动向后延长/克隆补齐，总帧数与切点绝不漂移。
 音乐优先 --music（默认 offset 0），其次 music.song + song_offset，最后 events.ref 原声（默认 offset 0）；--offset 覆盖起点。
 支持双模渲染：复刻模式严格核验音画对齐；原创模式支持 audio.mode="none" 无音轨直接渲染。"""
-import argparse, atexit, json, math, os, re, shutil, subprocess, tempfile
+import argparse
+import atexit
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
 from pathlib import Path
@@ -252,9 +260,11 @@ def audio_duration(stream, fmt):
 
 
 def probe(path, count=False):
-    return json.loads(subprocess.check_output([
-        'ffprobe', '-v', 'error', *(['-count_frames'] if count else []),
-        '-show_streams', '-show_format', '-of', 'json', str(path)]))
+    try:
+        from scripts.media_probe import probe_streams_and_format
+    except ImportError:
+        from media_probe import probe_streams_and_format
+    return probe_streams_and_format(path, count_frames=count)
 
 
 def validate_smart_approval(ev):
@@ -278,7 +288,7 @@ def validate_smart_approval(ev):
         validate_smart_workflow(sw)
         if sw.get('status') != 'approved':
             raise ValueError('SMART_WORKFLOW_NOT_APPROVED')
-        
+
         expected = fingerprint_render_plan(ev)
         if sw.get('approval_sha256') != expected:
             raise ValueError('SMART_WORKFLOW_APPROVAL_STALE')
@@ -315,14 +325,17 @@ def validate_timeline(ev):
     # 旧版没有 contracts 的人工时间轴保持兼容。
     if "contracts" in ev:
         try:
-            from scripts.shot_contract import ShotContract, validate_contracts
+            from scripts.shot_contract import preflight_contracts
         except ImportError:
-            from shot_contract import ShotContract, validate_contracts
-        contracts = [
-            c if isinstance(c, ShotContract) else ShotContract.from_dict(c)
-            for c in ev["contracts"]
-        ]
-        validate_contracts(contracts, fps=fps, shots=shots)
+            from shot_contract import preflight_contracts
+        preflight_contracts(
+            ev["contracts"],
+            fps=fps,
+            shots=shots,
+            required=True,
+            required_message="契约列表不能为空",
+            error_cls=ValueError,
+        )
         if not ev.get("smart_workflow"):
             raise ValueError("SMART_WORKFLOW_NOT_APPROVED: 带契约的计划不得绕过审批")
         audit = ev.get("contract_audit") or {}
@@ -477,6 +490,9 @@ def _maybe_smart_reframe_shot(src, shot, W, H, fr, fps, want_n, is_img, tmp, ref
     return reframed_vid, 0, True
 
 
+DEFAULT_COLOR_GRADE_STRENGTH = 0.6
+
+
 def _apply_color_grade_stage(in_video, out_video, color_cfg, ev, resolve_fn, fr, tmp):
     """后处理自动调色阶段：支持参考视频/图片、ColorProfile JSON 或 .cube 3D LUT，保留原音轨与帧率。"""
     try:
@@ -496,7 +512,7 @@ def _apply_color_grade_stage(in_video, out_video, color_cfg, ev, resolve_fn, fr,
             generate_cube_lut,
         )
 
-    strength = float(color_cfg.get('strength', 0.8))
+    strength = float(color_cfg.get('strength', DEFAULT_COLOR_GRADE_STRENGTH))
     if not math.isfinite(strength) or not (0.0 <= strength <= 1.0):
         raise ValueError(f'color_grade strength 必须在 [0.0, 1.0] 内：{strength!r}')
     preserve_luma = bool(color_cfg.get('preserve_luma', False))
@@ -773,7 +789,7 @@ def _build_inline_color_grade_filter(color_cfg, ev, shots, fps, resolve_fn, tmp)
             generate_cube_lut,
         )
 
-    strength = float(color_cfg.get('strength', 0.8))
+    strength = float(color_cfg.get('strength', DEFAULT_COLOR_GRADE_STRENGTH))
     if not math.isfinite(strength) or not (0.0 <= strength <= 1.0):
         raise ValueError(f'color_grade strength 必须在 [0.0, 1.0] 内：{strength!r}')
     preserve_luma = bool(color_cfg.get('preserve_luma', False))
@@ -866,7 +882,8 @@ def render_single_pass(
     if dur is None:
         dur = ev['frames'] / fps
     if resolve_fn is None:
-        resolve_fn = lambda p: str(Path(p).resolve())
+        def resolve_fn(p):
+            return str(Path(p).resolve())
     if in_trans is None:
         in_trans = [(None, 0)] * len(shots)
 
@@ -1158,14 +1175,16 @@ def _render_chains_multi_stage(chains, raw_parts, shots, in_trans, fr, tmp, max_
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('events'); ap.add_argument('out')
-    ap.add_argument('--music'); ap.add_argument('--offset', type=float)
+    ap.add_argument('events')
+    ap.add_argument('out')
+    ap.add_argument('--music')
+    ap.add_argument('--offset', type=float)
     ap.add_argument('--keep-temp', action='store_true', help='保留 ffv1 中间文件（排查用）')
     ap.add_argument('--transition', help='全局默认转场，如 fade:6 或 wipeleft:4（shots[i].transition 可单独覆盖）')
     ap.add_argument('--smart-reframe', action='store_true', help='当素材宽高比与输出尺寸不同时启用 smart_reframe 智能重构图')
     ap.add_argument('--color-grade', action='store_true', help='启用自动调色匹配（默认参考 events.ref 或 --reference-color）')
     ap.add_argument('--reference-color', help='调色参考视频/图片、ColorProfile JSON 或 .cube 3D LUT 路径')
-    ap.add_argument('--color-grade-strength', type=float, default=None, help='调色强度 [0.0, 1.0]（默认 0.8）')
+    ap.add_argument('--color-grade-strength', type=float, default=None, help='调色强度 [0.0, 1.0]（默认 0.6）')
     ap.add_argument('--overlays', '--overlay-track', dest='overlays', help='字幕/花字覆盖轨路径（.srt / .ass / .json）')
     ap.add_argument('--render-mode', choices=('single-pass', 'multi-stage', 'auto'), default='auto',
                     help='渲染管线模式：single-pass 单代滤镜图 / multi-stage 多阶段无损中间件 / auto 自动选择（默认 auto）')

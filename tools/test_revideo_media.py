@@ -1,6 +1,5 @@
 """strips 与 loudness 的契约（测维护源；需要 ffmpeg，无模型调用）。"""
 import contextlib
-import importlib.util
 import io
 import json
 import subprocess
@@ -10,17 +9,12 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-ROOT = Path(__file__).resolve().parent.parent / 'scripts'
-REPO = Path(__file__).resolve().parent.parent
-PROJECT = Path(__file__).resolve().parent.parent
+try:
+    from tools._common import REPO_ROOT as REPO, SCRIPTS_ROOT as ROOT, load_script_module as load
+except ImportError:
+    from _common import REPO_ROOT as REPO, SCRIPTS_ROOT as ROOT, load_script_module as load
 
-
-def load(name):
-    spec = importlib.util.spec_from_file_location(name, ROOT / f'{name}.py')
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+PROJECT = REPO
 
 
 check = load('check')

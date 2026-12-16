@@ -151,7 +151,7 @@ def _extract_window_features_fast(prepared: Dict[str, Any], lo: int, hi: int) ->
         win = prepared["sorted_frames"][lo:hi]
         lums = [f["luminance"] for f in win if "luminance" in f]
         motions = [f["motion"] for f in win if "motion" in f]
-        energy_curve = [round(l * m * 2.0, 3) for l, m in zip(lums, motions)][:16]
+        energy_curve = [round(lum * m * 2.0, 3) for lum, m in zip(lums, motions)][:16]
 
     return {
         "motion_intensity": round(avg_motion, 3),
@@ -627,7 +627,7 @@ def score_transition(prev_cand: Optional[Dict[str, Any]], cur_cand: Dict[str, An
     """评估相邻镜头间的动向连续性与重复惩罚。"""
     if not prev_cand:
         return 1.0
-    
+
     # 强烈惩罚相邻镜头重复使用同一素材
     if prev_cand.get("asset_id") == cur_cand.get("asset_id") or prev_cand.get("path") == cur_cand.get("path"):
         return 0.25
@@ -645,9 +645,10 @@ def propose(
     index: Dict[str, Any],
     top_k: int = 3,
     contract_threshold: float = 0.60,
+    allow_degraded: bool = False,
 ) -> Dict[str, Any]:
     """契约优先的逐镜候选列表。没有契约的旧工作流保持兼容。"""
-    from scripts.shot_contract import ShotContract, validate_contracts
+    from scripts.shot_contract import blend_contract_window_score, preflight_contracts
     from scripts.gap_analyzer import (
         MaterialDeficitError, analyze_material_gaps, evaluate_contract_match
     )
@@ -660,17 +661,16 @@ def propose(
         raise ValueError("top_k must be a positive integer")
 
     raw_contracts = events.get("contracts")
-    if ("contracts" in events and not raw_contracts) or (
-        events.get("contract_required") and not raw_contracts
-    ):
-        raise MaterialDeficitError("CONTRACTS_REQUIRED: 叙事候选生成缺少契约")
-    contracts = []
-    if raw_contracts:
-        contracts = [
-            item if isinstance(item, ShotContract) else ShotContract.from_dict(item)
-            for item in raw_contracts
-        ]
-        validate_contracts(contracts, fps=fps, shots=shots)
+    contracts_required = ("contracts" in events) or bool(events.get("contract_required"))
+    contracts = preflight_contracts(
+        raw_contracts,
+        fps=fps,
+        shots=shots,
+        required=contracts_required,
+        required_message="CONTRACTS_REQUIRED: 叙事候选生成缺少契约",
+        error_cls=MaterialDeficitError,
+    )
+    if contracts and not allow_degraded:
         gap_report = analyze_material_gaps(contracts, index, threshold=contract_threshold)
         if gap_report["status"] != "PASSED":
             raise MaterialDeficitError(
@@ -701,7 +701,7 @@ def propose(
         if default_aspect is not None and not shot_target.get("target_aspect_ratio"):
             shot_target["target_aspect_ratio"] = default_aspect
         parsed_target = _parse_score_target(shot_target)
-        scored_items: List[Tuple[float, str, Dict[str, Any], float, List[str], Optional[Dict[str, Any]]]] = []
+        scored_items: List[Tuple[int, float, str, Dict[str, Any], float, List[str], Optional[Dict[str, Any]]]] = []
         for a_idx, asset in enumerate(assets):
             w_key = (a_idx, dur_key)
             asset_windows = windows_by_asset_dur.get(w_key)
@@ -710,6 +710,7 @@ def propose(
                 windows_by_asset_dur[w_key] = asset_windows
             for window in asset_windows:
                 ev_match = None
+                is_pass = 0
                 if contract:
                     ev_match = evaluate_contract_match(
                         window, contract,
@@ -717,13 +718,17 @@ def propose(
                         require_window_evidence=True,
                     )
                     if ev_match["status"] != "PASS":
-                        continue
+                        if not allow_degraded:
+                            continue
+                        is_pass = 1
                 base = _score_candidate_parsed(parsed_target, window)
-                final_sc = (
-                    round(base * 0.45 + ev_match["score"] * 0.55, 3)
-                    if contract else base
+                final_sc = blend_contract_window_score(
+                    base,
+                    ev_match["score"] if (contract and ev_match is not None) else None,
+                    contract_passed=bool(contract and ev_match is not None and ev_match["status"] == "PASS"),
                 )
                 scored_items.append((
+                    is_pass,
                     -final_sc,
                     str(window.get("candidate_id") or ""),
                     window,
@@ -735,15 +740,16 @@ def propose(
             raise MaterialDeficitError(
                 f"NO_COMPLIANT_WINDOWS: 镜头 #{contract.id} 未找到语义合格的时间窗口"
             )
-        top_items = heapq.nsmallest(top_k, scored_items, key=lambda item: (item[0], item[1]))
+        top_items = heapq.nsmallest(top_k, scored_items, key=lambda item: (item[0], item[1], item[2]))
         top_candidates = []
-        for _neg_sc, _cid, base_win, final_sc, reasons, ev_match in top_items:
+        for _pass_rank, _neg_sc, _cid, base_win, final_sc, reasons, ev_match in top_items:
             win_copy = dict(base_win)
             win_copy["score"] = final_sc
             win_copy["reason_codes"] = list(reasons)
             if ev_match is not None:
                 win_copy["contract_status"] = ev_match["status"]
                 win_copy["contract_score"] = ev_match["score"]
+                win_copy["contract_reason"] = ev_match.get("reason")
             top_candidates.append(win_copy)
         slots_output.append({
             "shot_id": shot.get("id"),

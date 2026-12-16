@@ -492,7 +492,19 @@ def generate_html_review_report(
     total_duration = 0.0
     scored_values: List[float] = []
     status_counts = {"good": 0, "review": 0, "low": 0, "swapped": 0, "missing": 0}
+    promoted_count = 0
+    degraded_count = 0
     cards_html: List[str] = []
+
+    # Map plan-level degraded_shots & contract_warnings by stringified shot_id
+    plan_degraded_by_id: Dict[str, Dict[str, Any]] = {}
+    for item in plan.get("degraded_shots") or []:
+        if isinstance(item, dict) and item.get("shot_id") is not None:
+            plan_degraded_by_id[str(item["shot_id"])] = item
+    plan_warnings_by_id: Dict[str, List[Dict[str, Any]]] = {}
+    for item in plan.get("contract_warnings") or []:
+        if isinstance(item, dict) and item.get("shot_id") is not None:
+            plan_warnings_by_id.setdefault(str(item["shot_id"]), []).append(item)
 
     for idx, shot in enumerate(shots):
         shot_id = _get_shot_id(shot, idx)
@@ -506,6 +518,67 @@ def generate_html_review_report(
 
         status_label, status_key = _classify_status(shot, selected_asset, match_score)
         status_counts[status_key] = status_counts.get(status_key, 0) + 1
+
+        # Detect Policy 2A (promoted_from_image) & Policy 4B (degraded / contract_warnings)
+        sourcing_info = shot.get("sourcing") if isinstance(shot.get("sourcing"), dict) else {}
+        image_motion = shot.get("image_motion") if isinstance(shot.get("image_motion"), dict) else {}
+        is_promoted = bool(
+            shot.get("promoted_from_image") is True
+            or sourcing_info.get("promoted_from_image") is True
+            or bool(image_motion)
+        )
+        if is_promoted:
+            promoted_count += 1
+        motion_preset = str(
+            image_motion.get("motion_preset") or sourcing_info.get("motion_preset") or ""
+        ).strip()
+        promoted_label = (
+            f"PROMOTED FROM IMAGE ({motion_preset})" if motion_preset else "PROMOTED FROM IMAGE"
+        )
+        promoted_badge = (
+            f'<span class="meta-pill promoted-pill" data-badge="promoted_from_image">'
+            f'{html.escape(promoted_label, quote=True)}</span>'
+            if is_promoted
+            else ""
+        )
+
+        shot_warnings: List[Dict[str, Any]] = list(plan_warnings_by_id.get(shot_id, []))
+        if isinstance(shot.get("contract_warning"), dict) and not shot_warnings:
+            shot_warnings.append(shot["contract_warning"])
+        degraded_meta = plan_degraded_by_id.get(shot_id)
+        is_degraded = bool(shot.get("degraded") is True or degraded_meta is not None or shot_warnings)
+        if is_degraded:
+            degraded_count += 1
+        degraded_badge = (
+            '<span class="meta-pill degraded-pill" data-badge="degraded">DEGRADED / CONTRACT WARNING</span>'
+            if is_degraded
+            else ""
+        )
+
+        warning_box_html = ""
+        if is_degraded:
+            warn_items: List[str] = []
+            entries = shot_warnings if shot_warnings else ([degraded_meta] if degraded_meta else [])
+            for w in entries:
+                if not isinstance(w, dict):
+                    continue
+                reason_txt = str(w.get("reason") or w.get("message") or "Contract threshold not met")
+                missing_list = w.get("missing_requirements") or []
+                missing_txt = (
+                    f" &bull; Missing: {html.escape(', '.join(str(m) for m in missing_list), quote=True)}"
+                    if missing_list
+                    else ""
+                )
+                warn_items.append(
+                    f"<li><strong>Contract Warning:</strong> {html.escape(reason_txt, quote=True)}{missing_txt}</li>"
+                )
+            if not warn_items:
+                warn_items.append("<li><strong>Contract Warning:</strong> Shot assembled in degraded mode.</li>")
+            warning_box_html = f"""
+            <div class="warning-box" role="alert">
+              <ul>{''.join(warn_items)}</ul>
+            </div>
+            """
 
         ref_frame, remake_frame, ref_desc, remake_desc = _extract_shot_frames(
             plan,
@@ -573,16 +646,20 @@ def generate_html_review_report(
 
         selected_display = selected_asset or "Unassigned"
         card = f"""
-        <article class="shot-card" data-status="{html.escape(status_key)}" data-shot-id="{html.escape(shot_id)}">
+        <article class="shot-card{' shot-card-degraded' if is_degraded else ''}" data-status="{html.escape(status_key, quote=True)}" data-shot-id="{html.escape(shot_id, quote=True)}" data-promoted="{str(is_promoted).lower()}" data-degraded="{str(is_degraded).lower()}">
           <header class="shot-header">
             <div class="shot-title-group">
-              <span class="shot-id">Shot {html.escape(shot_id)}</span>
+              <span class="shot-id">Shot {html.escape(shot_id, quote=True)}</span>
               <span class="meta-pill">{start_s:.2f}s &ndash; {end_s:.2f}s ({dur_s:.2f}s)</span>
-              <span class="meta-pill score-pill">Match: {html.escape(_format_score(match_score))}</span>
+              <span class="meta-pill score-pill">Match: {html.escape(_format_score(match_score), quote=True)}</span>
+              {promoted_badge}
+              {degraded_badge}
               {history_badge}
             </div>
-            <span class="status-badge status-{html.escape(status_key)}">{html.escape(status_label)}</span>
+            <span class="status-badge status-{html.escape(status_key, quote=True)}">{html.escape(status_label, quote=True)}</span>
           </header>
+
+          {warning_box_html}
 
           <div class="compare-grid">
             <figure class="frame-box">
@@ -608,6 +685,19 @@ def generate_html_review_report(
 
     avg_score_str = _format_score(sum(scored_values) / len(scored_values)) if scored_values else "N/A"
     generated_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+    top_warning_banner = ""
+    if degraded_count > 0 or promoted_count > 0:
+        banner_parts: List[str] = []
+        if degraded_count > 0:
+            banner_parts.append(
+                f"<strong>{degraded_count} degraded shot(s)</strong> assembled with contract warnings (human review &amp; explicit approval required before render)"
+            )
+        if promoted_count > 0:
+            banner_parts.append(
+                f"<strong>{promoted_count} shot(s) promoted from still image</strong> with Ken Burns motion"
+            )
+        top_warning_banner = f'<div class="warning-banner" role="alert">{" &bull; ".join(banner_parts)}</div>'
 
     html_doc = f"""<!DOCTYPE html>
 <html lang="en">
@@ -713,6 +803,41 @@ def generate_html_review_report(
       color: #c9d1d9;
     }}
     .swapped-pill {{ border-color: rgba(163, 113, 247, 0.45); color: #d2a8ff; }}
+    .promoted-pill {{
+      background: rgba(56, 139, 253, 0.18);
+      border-color: rgba(88, 166, 255, 0.55);
+      color: #79c0ff;
+      font-weight: 600;
+    }}
+    .degraded-pill {{
+      background: rgba(248, 81, 73, 0.18);
+      border-color: rgba(248, 81, 73, 0.55);
+      color: #ff7b72;
+      font-weight: 700;
+    }}
+    .shot-card-degraded {{
+      border-color: rgba(248, 81, 73, 0.55);
+    }}
+    .warning-banner {{
+      background: rgba(210, 153, 34, 0.14);
+      border: 1px solid rgba(210, 153, 34, 0.55);
+      border-radius: 8px;
+      padding: 12px 14px;
+      margin-bottom: 18px;
+      color: #f2cc60;
+      font-size: 13px;
+    }}
+    .warning-banner strong {{ color: #ffd33d; }}
+    .warning-box {{
+      background: rgba(248, 81, 73, 0.12);
+      border: 1px solid rgba(248, 81, 73, 0.45);
+      border-radius: 6px;
+      padding: 8px 12px;
+      margin-bottom: 12px;
+      font-size: 12px;
+      color: #ffa198;
+    }}
+    .warning-box ul {{ margin: 0; padding-left: 18px; }}
     .status-badge {{
       font-size: 11px;
       font-weight: 700;
@@ -898,7 +1023,13 @@ def generate_html_review_report(
         <div class="stat-label">Swapped</div>
         <div class="stat-value">{status_counts['swapped']}</div>
       </div>
+      <div class="stat-card">
+        <div class="stat-label">Degraded / Image-Promoted</div>
+        <div class="stat-value">{degraded_count} / {promoted_count}</div>
+      </div>
     </section>
+
+    {top_warning_banner}
 
     <nav class="filter-bar" aria-label="Filter shots by status">
       <button type="button" class="filter-btn active" onclick="filterShots('all', this)">All ({len(shots)})</button>
@@ -1159,62 +1290,29 @@ def _find_shot_index(shots: Sequence[Dict[str, Any]], shot_id: Union[str, int]) 
 
 def _has_audio_stream(media_path: Optional[Union[str, Path]]) -> bool:
     """Return True if `media_path` exists and contains at least one audio stream (via ffprobe)."""
-    if not media_path or shutil.which("ffprobe") is None:
+    if not media_path:
         return False
     p = Path(media_path)
     if not p.is_file() or _is_image_file(p):
         return False
     try:
-        res = subprocess.run(
-            [
-                "ffprobe",
-                "-v",
-                "error",
-                "-select_streams",
-                "a",
-                "-show_entries",
-                "stream=codec_type",
-                "-of",
-                "csv=p=0",
-                str(p),
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            check=False,
-        )
-        return res.returncode == 0 and "audio" in (res.stdout or "")
-    except OSError:
-        return False
+        from scripts.media_probe import has_audio_stream
+    except ImportError:
+        from media_probe import has_audio_stream
+    return bool(has_audio_stream(p))
 
 
 def _probe_media_duration(media_path: Union[str, Path], default: float = 1.0) -> float:
     """Return media duration in seconds using ffprobe, falling back to OpenCV frame count / fps."""
     p = Path(media_path)
-    if shutil.which("ffprobe") is not None and p.is_file():
+    if p.is_file():
         try:
-            res = subprocess.run(
-                [
-                    "ffprobe",
-                    "-v",
-                    "error",
-                    "-show_entries",
-                    "format=duration",
-                    "-of",
-                    "csv=p=0",
-                    str(p),
-                ],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                check=False,
-            )
-            if res.returncode == 0:
-                val = float((res.stdout or "").strip().splitlines()[0])
-                if val > 0 and np.isfinite(val):
-                    return val
-        except (OSError, ValueError, IndexError):
-            pass
+            from scripts.media_probe import probe_duration
+        except ImportError:
+            from media_probe import probe_duration
+        val = probe_duration(p)
+        if val is not None:
+            return val
 
     cap = cv2.VideoCapture(str(p))
     if cap.isOpened():
@@ -2047,7 +2145,6 @@ def reassemble_segments(
 
     seg_has_audio = [_has_audio_stream(p) for p in resolved_paths] if (preserve_audio and ext_audio_path is None) else [False] * len(resolved_paths)
     any_seg_audio = any(seg_has_audio)
-    all_seg_audio = all(seg_has_audio) and any_seg_audio
 
     backend_norm = backend.lower().strip()
     if backend_norm == "ffmpeg":

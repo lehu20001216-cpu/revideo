@@ -1,14 +1,11 @@
 import json
 import unittest
 import copy
-from pathlib import Path
 
 # 在实现前导入会触发 ModuleNotFoundError (RED 阶段)
 try:
     from scripts.smart_schema import (
         validate_source_events,
-        validate_index,
-        validate_proposal,
         fingerprint_render_plan,
         validate_smart_workflow
     )

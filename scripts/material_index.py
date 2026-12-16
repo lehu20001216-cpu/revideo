@@ -88,17 +88,15 @@ def discover_assets(root: str) -> List[str]:
 
 def probe_asset(path: str) -> Dict[str, Any]:
     """通过 ffprobe 获取视频时长、编码、帧率与分辨率。"""
-    cmd = [
-        "ffprobe",
-        "-v", "error",
-        "-select_streams", "v:0",
-        "-show_entries", "stream=width,height,r_frame_rate,duration,codec_name:format=duration,size",
-        "-of", "json",
-        path
-    ]
     try:
-        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
-        meta = json.loads(res.stdout)
+        from scripts.media_probe import probe_video_stream
+    except ImportError:
+        from media_probe import probe_video_stream
+    try:
+        meta = probe_video_stream(
+            path,
+            entries="stream=width,height,r_frame_rate,duration,codec_name:format=duration,size",
+        )
     except Exception as e:
         return {"error": f"ffprobe_failed: {str(e)}", "valid": False}
 
@@ -204,7 +202,7 @@ def extract_features(frames: List[Dict[str, Any]]) -> Dict[str, Any]:
 
     avg_lum = sum(lums) / len(lums) if lums else 0.5
     avg_motion = sum(motions) / len(motions) if motions else 0.0
-    
+
     # 统计出现次数最多的非静止动向
     dom_dir = "static"
     if directions:
@@ -212,7 +210,7 @@ def extract_features(frames: List[Dict[str, Any]]) -> Dict[str, Any]:
         dom_dir = Counter(directions).most_common(1)[0][0]
 
     # 能量曲线由亮度和运动共同决定
-    energy_curve = [round(l * m * 2.0, 3) for l, m in zip(lums, motions)]
+    energy_curve = [round(lum * m * 2.0, 3) for lum, m in zip(lums, motions)]
 
     return {
         "motion_intensity": round(avg_motion, 3),

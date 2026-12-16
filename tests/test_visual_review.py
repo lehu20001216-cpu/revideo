@@ -1,7 +1,6 @@
 """Hermetic unit tests for scripts/visual_review.py."""
 
 import json
-import os
 import re
 import shutil
 import subprocess

@@ -25,7 +25,7 @@ def extract_audio_envelope(video_or_audio_path: str, sample_rate_hz: int = 100) 
         raw_audio = np.frombuffer(proc.stdout, dtype=np.int16).astype(np.float32) / 32768.0
         if len(raw_audio) == 0:
             return []
-        
+
         hop_size = 8000 // sample_rate_hz  # 80
         num_windows = len(raw_audio) // hop_size
         waveform_env = []

@@ -6,50 +6,49 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: "${{ github.workflow }}-${{ github.ref }}"
+  cancel-in-progress: true
+
 jobs:
   safety-regressions:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.11"
-      - name: Install minimal test dependencies
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+      - name: Install pinned test and lint dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install numpy opencv-python-headless pillow
+          python -m pip install -r requirements-dev.txt
       - name: Install video test prerequisites
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y ffmpeg
           ffmpeg -version | head -n 1
-      - name: Compile touched modules
+      - name: Lint repository with ruff
+        run: ruff check .
+      - name: Compile all Python files
         run: |
-          python -m py_compile \
-            scripts/shot_contract.py scripts/gap_analyzer.py \
-            scripts/material_index.py scripts/smart_match.py \
-            scripts/smart_reference.py scripts/asset_sourcing.py \
-            scripts/smart_compose.py scripts/smart_workflow.py \
-            scripts/remake.py scripts/analyze.py \
-            scripts/check.py scripts/scorecard.py \
-            scripts/visual_tagger.py scripts/color_grade.py \
-            scripts/smart_reframe.py scripts/visual_review.py \
-            scripts/extra_asset_providers.py scripts/image_motion.py \
-            scripts/overlay_replicator.py scripts/semantic_retrieval.py \
-            scripts/storyboard.py scripts/effects.py scripts/anchors.py \
-            tests/test_contract_safety_regression.py \
-            tests/test_e2e_replication.py tests/benchmark_replication.py \
-            tests/test_pipeline_integration.py tests/test_production_hardening.py \
-            tests/test_security_and_perf.py
-      - name: Run contract safety tests
-        run: python -m unittest discover -s tests -p test_contract_safety_regression.py -v
-      - name: Run existing composition and contract tests
-        run: |
-          python -m unittest discover -s tests -p test_shot_contract.py -v
-          python -m unittest discover -s tests -p test_smart_compose.py -v
-          python -m unittest discover -s tests -p test_diversity.py -v
+          python -c "
+          import pathlib, py_compile, sys
+          files = sorted(p for d in ('scripts', 'tools', 'tests') for p in pathlib.Path(d).rglob('*.py'))
+          for p in files:
+              py_compile.compile(str(p), doraise=True)
+          print(f'Compiled {len(files)} Python files successfully.')
+          "
       - name: Run complete unittest suite
         run: python -m unittest discover -s tests -v
-      - name: Run tools gate (维护源回归与媒体测试)
+      - name: Run tools gate (static checks, reference review, media tests)
         run: python -B -X utf8 tools/check_revideo.py --fast
+      - name: Run tools regression probes
+        run: python -B -X utf8 tools/test_revideo.py

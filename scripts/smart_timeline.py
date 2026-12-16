@@ -2,10 +2,8 @@
 
 import copy
 from fractions import Fraction
-import json
 import math
-import subprocess
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from scripts.peaks import analyze_audio_rhythm, parse_fps
 from scripts.smart_schema import CURRENT_SCHEMA_VERSION
@@ -38,22 +36,12 @@ def probe_audio_duration_and_beats(
         pass
 
     # 回退：仅用 ffprobe 获取时长（无真实峰值时返回空节拍）
-    cmd = [
-        "ffprobe",
-        "-v", "error",
-        "-select_streams", "a:0",
-        "-show_entries", "stream=duration:format=duration",
-        "-of", "json",
-        bgm_path,
-    ]
     try:
-        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
-        meta = json.loads(res.stdout)
-        dur_str = (meta.get("streams") or [{}])[0].get("duration") or meta.get("format", {}).get("duration")
-        dur = float(dur_str) if dur_str else 0.0
-        return (dur, [], "ffprobe_fallback") if dur > 0 else (0.0, [], "none")
-    except Exception:
-        return 0.0, [], "none"
+        from scripts.media_probe import probe_duration
+    except ImportError:
+        from media_probe import probe_duration
+    dur = probe_duration(bgm_path, select_streams="a:0")
+    return (dur, [], "ffprobe_fallback") if dur and dur > 0 else (0.0, [], "none")
 
 
 def _filter_beats_min_spacing(

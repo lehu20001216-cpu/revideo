@@ -3,7 +3,6 @@ import shutil
 import subprocess
 import tempfile
 import unittest
-from pathlib import Path
 from scripts.smart_preview import generate_preview, render_draft_video
 
 
@@ -35,7 +34,7 @@ class TestSmartPreview(unittest.TestCase):
         }
         out_html = os.path.join(self.tmp_dir, "test_xss.html")
         generate_preview(events, out_html, generate_draft_if_missing=False)
-        
+
         with open(out_html, "r", encoding="utf-8") as f:
             content = f.read()
 

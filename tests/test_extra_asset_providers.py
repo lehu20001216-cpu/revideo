@@ -66,7 +66,8 @@ class TestMediaCandidateAndProtocol(unittest.TestCase):
         self.assertEqual(restored, cand)
 
     def test_providers_satisfy_asset_provider_protocol(self):
-        noop_fetcher = lambda url, headers: {}
+        def noop_fetcher(url, headers):
+            return {}
         self.assertIsInstance(WikimediaCommonsProvider(http_fetcher=noop_fetcher), AssetProvider)
         self.assertIsInstance(UnsplashProvider(access_key="k", http_fetcher=noop_fetcher), AssetProvider)
         self.assertIsInstance(OpenverseProvider(http_fetcher=noop_fetcher), AssetProvider)

@@ -7,7 +7,7 @@ and grades single videos or clip batches.
 
 CLI usage:
     python scripts/color_grade.py profile <ref> [--sample-frames 16] [--output profile.json]
-    python scripts/color_grade.py match <src> --reference <ref> --output <out> [--strength 0.8]
+    python scripts/color_grade.py match <src> --reference <ref> --output <out> [--strength 0.6]
     python scripts/color_grade.py lut <src> --reference <ref> --output <file.cube> [--size 17]
 """
 
@@ -28,6 +28,7 @@ import numpy as np
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v", ".ts", ".flv"}
+DEFAULT_COLOR_GRADE_STRENGTH: float = 0.6
 
 # Standard D65 illuminant reference white for CIE XYZ <-> CIE L*a*b*
 _D65_WHITE = np.array([0.95047, 1.00000, 1.08883], dtype=np.float64)
@@ -234,22 +235,19 @@ def _write_image_rgb(path: Path, rgb: np.ndarray) -> None:
 
 def _probe_video(path: Path) -> Tuple[int, int, float, float]:
     """Return (width, height, duration_sec, fps) for a video using ffprobe."""
-    cmd = [
-        "ffprobe",
-        "-v",
-        "error",
-        "-select_streams",
-        "v:0",
-        "-show_entries",
-        "stream=width,height,r_frame_rate,duration:format=duration",
-        "-of",
-        "json",
-        str(path),
-    ]
-    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
-    if res.returncode != 0:
-        raise RuntimeError(f"ffprobe failed for {path}: {res.stderr.strip()}")
-    meta = json.loads(res.stdout or "{}")
+    try:
+        from scripts.media_probe import parse_fps_fraction, probe_video_stream
+    except ImportError:
+        from media_probe import parse_fps_fraction, probe_video_stream
+    try:
+        meta = probe_video_stream(
+            path,
+            entries="stream=width,height,r_frame_rate,duration:format=duration",
+        )
+    except (subprocess.CalledProcessError, OSError) as exc:
+        stderr = getattr(exc, "stderr", b"")
+        err_msg = stderr.decode("utf-8", errors="replace").strip() if isinstance(stderr, (bytes, bytearray)) else str(exc)
+        raise RuntimeError(f"ffprobe failed for {path}: {err_msg}") from exc
     streams = meta.get("streams") or []
     if not streams:
         raise ValueError(f"No video stream found in {path}")
@@ -258,22 +256,7 @@ def _probe_video(path: Path) -> Tuple[int, int, float, float]:
     h = int(s["height"])
     dur_str = s.get("duration") or meta.get("format", {}).get("duration")
     duration = float(dur_str) if dur_str and dur_str != "N/A" else 0.0
-
-    fps = 30.0
-    r_fps = s.get("r_frame_rate", "")
-    if "/" in r_fps:
-        num, den = r_fps.split("/", 1)
-        try:
-            den_f = float(den)
-            if den_f > 0:
-                fps = float(num) / den_f
-        except ValueError:
-            pass
-    elif r_fps:
-        try:
-            fps = float(r_fps)
-        except ValueError:
-            pass
+    fps = parse_fps_fraction(s.get("r_frame_rate"), default=30.0) or 30.0
     return w, h, duration, max(fps, 1.0)
 
 
@@ -469,7 +452,7 @@ def match_frame_color(
     frame: np.ndarray,
     src_profile: ColorProfile,
     ref_profile: ColorProfile,
-    strength: float = 0.8,
+    strength: float = DEFAULT_COLOR_GRADE_STRENGTH,
     preserve_luma: bool = False,
     min_std_ratio: float = 0.25,
     max_std_ratio: float = 2.5,
@@ -544,7 +527,7 @@ def generate_cube_lut(
     ref_profile: ColorProfile,
     output_path: Union[str, Path],
     size: int = 17,
-    strength: float = 0.8,
+    strength: float = DEFAULT_COLOR_GRADE_STRENGTH,
     preserve_luma: bool = False,
     title: str = "Revideo Auto Color Grade",
 ) -> str:
@@ -597,7 +580,7 @@ def build_ffmpeg_grade_filter(
     src_profile: ColorProfile,
     ref_profile: ColorProfile,
     lut_path: Optional[Union[str, Path]] = None,
-    strength: float = 0.8,
+    strength: float = DEFAULT_COLOR_GRADE_STRENGTH,
 ) -> str:
     """Build an FFmpeg video filter string for color grading.
 
@@ -652,7 +635,7 @@ def grade_video(
     input_path: Union[str, Path],
     output_path: Union[str, Path],
     ref_profile: Union[ColorProfile, str, Path],
-    strength: float = 0.8,
+    strength: float = DEFAULT_COLOR_GRADE_STRENGTH,
     lut_size: int = 17,
     preserve_luma: bool = False,
     use_lut: bool = True,
@@ -725,7 +708,7 @@ def grade_clip_batch(
     clips: Iterable[Union[str, Path]],
     ref_media: Union[ColorProfile, str, Path],
     output_dir: Union[str, Path],
-    strength: float = 0.8,
+    strength: float = DEFAULT_COLOR_GRADE_STRENGTH,
     lut_size: int = 17,
     preserve_luma: bool = False,
     use_lut: bool = True,
@@ -781,7 +764,12 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     p_match.add_argument("source", help="Path to source video or image.")
     p_match.add_argument("--reference", "-r", required=True, help="Path to reference video or image.")
     p_match.add_argument("--output", "-o", required=True, help="Path to graded output video or image.")
-    p_match.add_argument("--strength", type=float, default=0.8, help="Blend strength in [0.0, 1.0].")
+    p_match.add_argument(
+        "--strength",
+        type=float,
+        default=DEFAULT_COLOR_GRADE_STRENGTH,
+        help="Blend strength in [0.0, 1.0] (default: 0.6).",
+    )
     p_match.add_argument("--lut-size", type=int, default=17, help="3D LUT grid size (default: 17).")
     p_match.add_argument("--preserve-luma", action="store_true", help="Keep original luminance channel.")
     p_match.add_argument("--no-lut", action="store_true", help="Use eq/colorbalance instead of 3D LUT.")
@@ -792,7 +780,12 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     p_lut.add_argument("--reference", "-r", required=True, help="Path to reference video or image.")
     p_lut.add_argument("--output", "-o", required=True, help="Path to output .cube LUT file.")
     p_lut.add_argument("--size", type=int, default=17, help="3D LUT grid size (default: 17).")
-    p_lut.add_argument("--strength", type=float, default=0.8, help="Blend strength in [0.0, 1.0].")
+    p_lut.add_argument(
+        "--strength",
+        type=float,
+        default=DEFAULT_COLOR_GRADE_STRENGTH,
+        help="Blend strength in [0.0, 1.0] (default: 0.6).",
+    )
     p_lut.add_argument("--preserve-luma", action="store_true", help="Keep original luminance channel.")
     p_lut.add_argument("--sample-frames", type=int, default=16, help="Frames to sample for videos.")
 
