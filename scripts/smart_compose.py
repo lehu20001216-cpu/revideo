@@ -22,7 +22,8 @@ def compose(
     constraints: Optional[Dict[str, Any]] = None,
     preset: str = "default",
     allow_forced_fill: bool = False,
-    task_sheet_out: Optional[str] = None
+    task_sheet_out: Optional[str] = None,
+    allow_degraded: bool = False,
 ) -> Dict[str, Any]:
     """使用真正波束搜索（Beam Search）执行全片镜头全局优化组接。
     考虑单镜审美特征契合度、相邻镜头转场衔接与全局素材重复度惩罚，杜绝局部贪心组接。
@@ -62,9 +63,10 @@ def compose(
         required_message="CONTRACTS_REQUIRED: 智能叙事组接必须提供非空 contracts",
         error_cls=MaterialDeficitError,
     )
+    allow_relaxed = bool(allow_forced_fill or allow_degraded)
     if parsed_contracts:
         gap_res = analyze_material_gaps(parsed_contracts, index, threshold=threshold)
-        if gap_res["status"] != "PASSED" and not allow_forced_fill:
+        if gap_res["status"] != "PASSED" and not allow_relaxed:
             sheet = Path(task_sheet_out or "capture_task_sheet.md")
             generate_capture_task_sheet(gap_res, sheet)
             raise MaterialDeficitError(
@@ -117,7 +119,7 @@ def compose(
                                     assessment["mismatches"] or assessment["missing"]
                                 ) or assessment["reason"],
                             }
-                        if not allow_forced_fill:
+                        if not allow_relaxed:
                             continue
                 score = score_candidate(shot_target, w, preset=preset)
                 if not math.isfinite(score):
@@ -180,14 +182,14 @@ def compose(
             prev = path[-1] if path else None
             for c in cands:
                 # 0. 相邻镜头绝对防重复硬门禁
-                if prev and not allow_forced_fill and (prev.get("path") == c.get("path") or prev.get("asset_id") == c.get("asset_id")):
+                if prev and not allow_relaxed and (prev.get("path") == c.get("path") or prev.get("asset_id") == c.get("asset_id")):
                     continue
 
                 # 1. 全局素材使用频次硬门禁：单素材全片复用绝对不超过 2 次
                 used_paths = [p.get("path") for p in path if p is not None]
                 cur_path = c.get("path")
                 use_count = sum(1 for p in used_paths if p == cur_path)
-                if use_count >= 2 and not allow_forced_fill:
+                if use_count >= 2 and not allow_relaxed:
                     continue  # 未授权禁止超限复用
 
                 # Match Cut 属于跨镜头硬约束，不能用高运动能量或场景分数补足。
@@ -195,7 +197,7 @@ def compose(
                     evaluate_match_cut_transition(prev, c, parsed_contracts[t])
                     if parsed_contracts else {"status": "PASS", "reason": "not_required"}
                 )
-                if transition["status"] != "PASS" and not allow_forced_fill:
+                if transition["status"] != "PASS" and not allow_relaxed:
                     continue
                 candidate_for_path = dict(c)
                 candidate_for_path["transition_status"] = transition["status"]

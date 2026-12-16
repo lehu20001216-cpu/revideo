@@ -804,6 +804,7 @@ class ImageToClipFallbackOrchestrator:
         candidates: List[MediaCandidate],
         req: ShotRequirement,
         exclude_keys: Optional[Sequence[Tuple[str, str]]] = None,
+        allowed_licenses: Optional[Sequence[str]] = None,
     ) -> Optional[MediaCandidate]:
         valid = [
             c
@@ -812,6 +813,22 @@ class ImageToClipFallbackOrchestrator:
             and (c.width == 0 or c.width >= req.min_width)
             and (c.height == 0 or c.height >= req.min_height)
         ]
+        if allowed_licenses:
+            try:
+                from scripts.semantic_retrieval import (
+                    _is_local_with_implicit_license,
+                    _license_matches,
+                )
+            except ImportError:
+                from semantic_retrieval import (  # type: ignore[no-redef]
+                    _is_local_with_implicit_license,
+                    _license_matches,
+                )
+            valid = [
+                c
+                for c in valid
+                if _is_local_with_implicit_license(c) or _license_matches(c.license, allowed_licenses)
+            ]
         if not valid:
             return None
         if exclude_keys:
@@ -842,6 +859,7 @@ class ImageToClipFallbackOrchestrator:
         prefer_video: bool = True,
         limit_per_provider: int = 5,
         exclude_candidate_keys: Optional[Sequence[Tuple[str, str]]] = None,
+        allowed_licenses: Optional[Sequence[str]] = None,
     ) -> FallbackClipResult:
         """Fulfill a shot requirement from providers, promoting still images when video is unavailable."""
         req = _normalize_shot_requirement(shot)
@@ -894,6 +912,7 @@ class ImageToClipFallbackOrchestrator:
             image_candidates,
             req,
             exclude_keys=exclude_candidate_keys,
+            allowed_licenses=allowed_licenses,
         )
         if best_image is None:
             return FallbackClipResult(

@@ -164,6 +164,12 @@ for _cluster, _terms in _CONCEPT_ONTOLOGY.items():
                 _TOKEN_TO_CONCEPTS.setdefault(_part, []).append(_cluster)
 
 
+DEFAULT_ALLOWED_LICENSES: Tuple[str, ...] = ("CC0", "CC-BY")
+
+_LOCAL_PROVIDER_NAMES = frozenset({"local", "local_catalog", "local_image_catalog"})
+_IMPLICIT_LOCAL_LICENSES = frozenset({"", "local", "local_catalog", "local_image_catalog"})
+
+
 def _get_field(obj: Any, name: str, default: Any = None) -> Any:
     if isinstance(obj, dict):
         return obj.get(name, default)
@@ -177,11 +183,36 @@ def _normalize_license_token(raw: Any) -> str:
         return "unknown"
     s = re.sub(r"[_/]+", " ", s)
     s = re.sub(r"\s+", " ", s).strip()
-    # Canonicalize common Creative Commons / public domain variants
-    if s in ("public domain", "pd", "cc0", "cc0 1.0", "cc0-1.0", "cc-0", "cc 0", "cc0 1.0 universal"):
+    # Canonicalize common Creative Commons / public domain / free stock variants
+    if s in (
+        "public domain",
+        "public-domain",
+        "pd",
+        "pdm",
+        "cc0",
+        "cc0 1.0",
+        "cc0-1.0",
+        "cc-0",
+        "cc 0",
+        "cc-zero",
+        "cc zero",
+        "zero",
+        "cc0 1.0 universal",
+        "pexels",
+        "pexels license",
+        "pixabay",
+        "pixabay license",
+        "pixabay content license",
+        "unsplash",
+        "unsplash license",
+    ):
         return "cc0"
-    # Match CC-BY variants without conflating CC-BY with CC-BY-NC / CC-BY-SA / CC-BY-ND
-    cc_m = re.match(r"^cc[\s\-]*by(?:[\s\-]*(sa|nc|nd|nc[\s\-]*sa|nc[\s\-]*nd))?(?:[\s\-]*\d+(?:\.\d+)?)?$", s)
+    # Match CC-BY (and Openverse short 'by' / 'by-4.0') variants without conflating
+    # CC-BY with CC-BY-NC / CC-BY-SA / CC-BY-ND
+    cc_m = re.match(
+        r"^(?:cc[\s\-]*)?by(?:[\s\-]*(sa|nc|nd|nc[\s\-]*sa|nc[\s\-]*nd))?(?:[\s\-]*\d+(?:\.\d+)?)?$",
+        s,
+    )
     if cc_m:
         suffix = cc_m.group(1)
         if suffix:
@@ -189,6 +220,17 @@ def _normalize_license_token(raw: Any) -> str:
             return f"cc-by-{norm_suf}"
         return "cc-by"
     return s
+
+
+def _is_local_with_implicit_license(candidate: Any) -> bool:
+    """Return True if candidate is a local asset without an explicit external license."""
+    source_origin = str(_get_field(candidate, "source_origin", "") or "").strip().lower()
+    provider = str(_get_field(candidate, "provider", "") or "").strip().lower()
+    is_local = source_origin == "local" or provider in _LOCAL_PROVIDER_NAMES
+    if not is_local:
+        return False
+    raw_lic = str(_get_field(candidate, "license", "") or "").strip().lower()
+    return raw_lic in _IMPLICIT_LOCAL_LICENSES or raw_lic == "unknown"
 
 
 def _license_matches(candidate_license: Any, allowed_licenses: Sequence[str]) -> bool:
@@ -251,7 +293,7 @@ def check_candidate_payload(
     eff_licenses = allowed_licenses
     if eff_licenses is None:
         eff_licenses = _get_field(requirement, "allowed_licenses")
-    if eff_licenses:
+    if eff_licenses and not _is_local_with_implicit_license(candidate):
         cand_lic = _get_field(candidate, "license", "unknown")
         if not _license_matches(cand_lic, eff_licenses):
             reasons.append(f"license:{cand_lic} not in {list(eff_licenses)}")

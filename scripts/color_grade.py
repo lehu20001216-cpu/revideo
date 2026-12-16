@@ -7,7 +7,7 @@ and grades single videos or clip batches.
 
 CLI usage:
     python scripts/color_grade.py profile <ref> [--sample-frames 16] [--output profile.json]
-    python scripts/color_grade.py match <src> --reference <ref> --output <out> [--strength 0.8]
+    python scripts/color_grade.py match <src> --reference <ref> --output <out> [--strength 0.6]
     python scripts/color_grade.py lut <src> --reference <ref> --output <file.cube> [--size 17]
 """
 
@@ -28,6 +28,7 @@ import numpy as np
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v", ".ts", ".flv"}
+DEFAULT_COLOR_GRADE_STRENGTH: float = 0.6
 
 # Standard D65 illuminant reference white for CIE XYZ <-> CIE L*a*b*
 _D65_WHITE = np.array([0.95047, 1.00000, 1.08883], dtype=np.float64)
@@ -451,7 +452,7 @@ def match_frame_color(
     frame: np.ndarray,
     src_profile: ColorProfile,
     ref_profile: ColorProfile,
-    strength: float = 0.8,
+    strength: float = DEFAULT_COLOR_GRADE_STRENGTH,
     preserve_luma: bool = False,
     min_std_ratio: float = 0.25,
     max_std_ratio: float = 2.5,
@@ -526,7 +527,7 @@ def generate_cube_lut(
     ref_profile: ColorProfile,
     output_path: Union[str, Path],
     size: int = 17,
-    strength: float = 0.8,
+    strength: float = DEFAULT_COLOR_GRADE_STRENGTH,
     preserve_luma: bool = False,
     title: str = "Revideo Auto Color Grade",
 ) -> str:
@@ -579,7 +580,7 @@ def build_ffmpeg_grade_filter(
     src_profile: ColorProfile,
     ref_profile: ColorProfile,
     lut_path: Optional[Union[str, Path]] = None,
-    strength: float = 0.8,
+    strength: float = DEFAULT_COLOR_GRADE_STRENGTH,
 ) -> str:
     """Build an FFmpeg video filter string for color grading.
 
@@ -634,7 +635,7 @@ def grade_video(
     input_path: Union[str, Path],
     output_path: Union[str, Path],
     ref_profile: Union[ColorProfile, str, Path],
-    strength: float = 0.8,
+    strength: float = DEFAULT_COLOR_GRADE_STRENGTH,
     lut_size: int = 17,
     preserve_luma: bool = False,
     use_lut: bool = True,
@@ -707,7 +708,7 @@ def grade_clip_batch(
     clips: Iterable[Union[str, Path]],
     ref_media: Union[ColorProfile, str, Path],
     output_dir: Union[str, Path],
-    strength: float = 0.8,
+    strength: float = DEFAULT_COLOR_GRADE_STRENGTH,
     lut_size: int = 17,
     preserve_luma: bool = False,
     use_lut: bool = True,
@@ -763,7 +764,12 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     p_match.add_argument("source", help="Path to source video or image.")
     p_match.add_argument("--reference", "-r", required=True, help="Path to reference video or image.")
     p_match.add_argument("--output", "-o", required=True, help="Path to graded output video or image.")
-    p_match.add_argument("--strength", type=float, default=0.8, help="Blend strength in [0.0, 1.0].")
+    p_match.add_argument(
+        "--strength",
+        type=float,
+        default=DEFAULT_COLOR_GRADE_STRENGTH,
+        help="Blend strength in [0.0, 1.0] (default: 0.6).",
+    )
     p_match.add_argument("--lut-size", type=int, default=17, help="3D LUT grid size (default: 17).")
     p_match.add_argument("--preserve-luma", action="store_true", help="Keep original luminance channel.")
     p_match.add_argument("--no-lut", action="store_true", help="Use eq/colorbalance instead of 3D LUT.")
@@ -774,7 +780,12 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     p_lut.add_argument("--reference", "-r", required=True, help="Path to reference video or image.")
     p_lut.add_argument("--output", "-o", required=True, help="Path to output .cube LUT file.")
     p_lut.add_argument("--size", type=int, default=17, help="3D LUT grid size (default: 17).")
-    p_lut.add_argument("--strength", type=float, default=0.8, help="Blend strength in [0.0, 1.0].")
+    p_lut.add_argument(
+        "--strength",
+        type=float,
+        default=DEFAULT_COLOR_GRADE_STRENGTH,
+        help="Blend strength in [0.0, 1.0] (default: 0.6).",
+    )
     p_lut.add_argument("--preserve-luma", action="store_true", help="Keep original luminance channel.")
     p_lut.add_argument("--sample-frames", type=int, default=16, help="Frames to sample for videos.")
 

@@ -25,6 +25,7 @@ from scripts.material_index import (
 
 try:
     from scripts.semantic_retrieval import (
+        DEFAULT_ALLOWED_LICENSES,
         HybridSemanticRetriever,
         build_candidate_text,
         build_requirement_text,
@@ -34,6 +35,7 @@ try:
     )
 except ImportError:
     from semantic_retrieval import (  # type: ignore[no-redef]
+        DEFAULT_ALLOWED_LICENSES,
         HybridSemanticRetriever,
         build_candidate_text,
         build_requirement_text,
@@ -973,9 +975,9 @@ class AssetSourcer:
         offline: bool = False,
         auto_verify_sourced: bool = False,
         image_providers: Optional[Sequence[Any]] = None,
-        allow_image_fallback: bool = False,
+        allow_image_fallback: bool = True,
         motion_backend: str = "auto",
-        allowed_licenses: Optional[Sequence[str]] = None,
+        allowed_licenses: Optional[Sequence[str]] = DEFAULT_ALLOWED_LICENSES,
         retriever: Optional[HybridSemanticRetriever] = None,
     ):
         self.providers: List[AssetProvider] = list(providers) if providers is not None else build_default_providers(offline=offline)
@@ -983,8 +985,11 @@ class AssetSourcer:
         self.offline = bool(offline)
         self.auto_verify_sourced = bool(auto_verify_sourced)
         self.image_providers: List[Any] = list(image_providers) if image_providers is not None else []
-        self.allow_image_fallback = bool(allow_image_fallback) or bool(self.image_providers)
-        self.allowed_licenses: Optional[List[str]] = list(allowed_licenses) if allowed_licenses else None
+        self.allow_image_fallback = bool(allow_image_fallback)
+        if allowed_licenses is None:
+            self.allowed_licenses: Optional[List[str]] = list(DEFAULT_ALLOWED_LICENSES)
+        else:
+            self.allowed_licenses = list(allowed_licenses) if allowed_licenses else None
         self.retriever: Optional[HybridSemanticRetriever] = retriever
         raw_backend = str(motion_backend or "auto").strip().lower()
         if raw_backend == "auto":
@@ -1226,6 +1231,7 @@ class AssetSourcer:
                         prefer_video=False,
                         limit_per_provider=max(max_candidates_per_shot, len(used_candidate_keys) + max_candidates_per_shot),
                         exclude_candidate_keys=used_candidate_keys,
+                        allowed_licenses=req.allowed_licenses,
                     )
                     if fb_res.errors:
                         provider_errors.extend(fb_res.errors)
@@ -1258,10 +1264,12 @@ class AssetSourcer:
                         sourcing_meta = {
                             "provider": img_cand.provider,
                             "provider_asset_id": img_cand.asset_id,
+                            "title": img_cand.title or "",
                             "query": query.query_text,
                             "target_shot_id": sid,
                             "license": synth_cand.license,
                             "attribution": synth_cand.attribution,
+                            "source_url": img_cand.url or img_cand.preview_url or "",
                             "candidate_score": synth_cand.score,
                             "promoted_from_image": True,
                             "source_image_path": img_cand.local_path,
@@ -1312,13 +1320,24 @@ class AssetSourcer:
             provider, chosen_cand, _ = best_pair
             try:
                 local_path = provider.download(chosen_cand, self.download_dir)
+                cand_meta = chosen_cand.metadata if isinstance(chosen_cand.metadata, dict) else {}
+                source_url = (
+                    cand_meta.get("pexels_url")
+                    or cand_meta.get("page_url")
+                    or cand_meta.get("source_url")
+                    or chosen_cand.preview_url
+                    or chosen_cand.download_url
+                    or ""
+                )
                 sourcing_meta = {
                     "provider": provider.name,
                     "provider_asset_id": chosen_cand.provider_asset_id,
+                    "title": chosen_cand.title or "",
                     "query": query.query_text,
                     "target_shot_id": sid,
                     "license": chosen_cand.license,
                     "attribution": chosen_cand.attribution,
+                    "source_url": str(source_url),
                     "candidate_score": chosen_cand.score,
                 }
                 probed_dur = chosen_cand.duration_seconds
