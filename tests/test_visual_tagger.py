@@ -361,6 +361,61 @@ class TestVisualTagger(unittest.TestCase):
         self.assertEqual(a1["asset_id"], "asset_missing")
         self.assertNotIn("visual_stats", a1)
 
+    def test_enrich_material_index_initializes_missing_or_null_features(self) -> None:
+        index_path = os.path.join(self.tmp_dir, "material_index_no_features.json")
+        enriched_path = os.path.join(self.tmp_dir, "material_index_no_features_enriched.json")
+
+        original_doc = {
+            "schema_version": 1,
+            "assets": [
+                {
+                    "asset_id": "asset_no_features_key",
+                    "path": self.warm_img,
+                    "valid": True,
+                },
+                {
+                    "asset_id": "asset_null_features",
+                    "path": self.moving_video,
+                    "valid": True,
+                    "features": None,
+                },
+                {
+                    "asset_id": "asset_non_dict_features",
+                    "path": self.cool_img,
+                    "valid": True,
+                    "features": "invalid_placeholder",
+                },
+            ],
+        }
+        Path(index_path).write_text(json.dumps(original_doc, indent=2), encoding="utf-8")
+
+        enriched = enrich_material_index(index_path, output_path=enriched_path)
+        self.assertEqual(enriched["visual_enrichment"]["enriched"], 3)
+        self.assertEqual(enriched["visual_enrichment"]["failed"], 0)
+
+        reloaded = json.loads(Path(enriched_path).read_text(encoding="utf-8"))
+        for asset in reloaded["assets"]:
+            self.assertIn("features", asset)
+            self.assertIsInstance(asset["features"], dict)
+            feats = asset["features"]
+            self.assertIsInstance(feats.get("visual_tags"), list)
+            self.assertGreater(len(feats["visual_tags"]), 0)
+            self.assertEqual(feats["visual_tags"], asset["visual_tags"])
+            self.assertIn(feats.get("framing"), FRAMING_CLASSES)
+            self.assertEqual(feats["framing"], asset["framing"])
+            self.assertIn(feats.get("motion_level"), MOTION_LEVELS)
+            self.assertEqual(feats["motion_level"], asset["motion_level"])
+            self.assertIn("color_palette", feats)
+            self.assertIn("color_mood", feats)
+            self.assertIn("sharpness", feats)
+            self.assertIn("contrast", feats)
+            self.assertIn("orientation", feats)
+
+        # Verify specific attributes on each entry
+        self.assertIn("warm", reloaded["assets"][0]["features"]["visual_tags"])
+        self.assertNotEqual(reloaded["assets"][1]["features"]["motion_level"], "static")
+        self.assertIn("cool", reloaded["assets"][2]["features"]["visual_tags"])
+
     def test_graceful_fallback_without_opencv(self) -> None:
         with mock.patch.object(visual_tagger, "_HAS_CV2", False), mock.patch.object(visual_tagger, "cv2", None):
             img_res = tag_media(self.warm_img)

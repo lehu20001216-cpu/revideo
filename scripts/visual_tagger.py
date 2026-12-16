@@ -1108,20 +1108,23 @@ def enrich_material_index(
             asset["annotator_metadata"] = tagged["annotator_metadata"]
 
         features = asset.get("features")
-        if isinstance(features, dict):
-            existing_feat_tags = features.get("visual_tags")
-            features["visual_tags"] = deduplicate_tags(
-                list(existing_feat_tags) + merged_tags
-                if isinstance(existing_feat_tags, list)
-                else merged_tags
-            )
-            features["framing"] = tagged["framing"]
-            features["motion_level"] = tagged["motion_level"]
-            features["color_palette"] = tagged["color_palette"]
-            features["color_mood"] = tagged["color_mood"]
-            features["sharpness"] = tagged["sharpness"]
-            features["contrast"] = tagged["contrast"]
-            features["orientation"] = tagged["orientation"]
+        if not isinstance(features, dict):
+            features = {}
+            asset["features"] = features
+
+        existing_feat_tags = features.get("visual_tags")
+        features["visual_tags"] = deduplicate_tags(
+            list(existing_feat_tags) + merged_tags
+            if isinstance(existing_feat_tags, list)
+            else merged_tags
+        )
+        features["framing"] = tagged["framing"]
+        features["motion_level"] = tagged["motion_level"]
+        features["color_palette"] = tagged["color_palette"]
+        features["color_mood"] = tagged["color_mood"]
+        features["sharpness"] = tagged["sharpness"]
+        features["contrast"] = tagged["contrast"]
+        features["orientation"] = tagged["orientation"]
 
         enriched_count += 1
 
