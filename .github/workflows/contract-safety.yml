@@ -18,7 +18,7 @@ jobs:
       - name: Install minimal test dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install numpy opencv-python-headless
+          python -m pip install numpy opencv-python-headless pillow
       - name: Install video test prerequisites
         run: |
           sudo apt-get update -qq
@@ -29,6 +29,7 @@ jobs:
           python -m py_compile \
             scripts/shot_contract.py scripts/gap_analyzer.py \
             scripts/material_index.py scripts/smart_match.py \
+            scripts/smart_reference.py scripts/asset_sourcing.py \
             scripts/smart_compose.py scripts/smart_workflow.py \
             scripts/remake.py tests/test_contract_safety_regression.py
       - name: Run contract safety tests

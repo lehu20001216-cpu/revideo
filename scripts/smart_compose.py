@@ -73,9 +73,22 @@ def compose(
     # 扫描整段素材时存在一个合格动作，并不等于所有入点都合格。
     shot_candidates: List[List[Dict[str, Any]]] = []
     window_deficits = []
+    ref_size = timeline.get("size")
+    default_orientation = None
+    default_aspect = None
+    if isinstance(ref_size, (list, tuple)) and len(ref_size) >= 2:
+        from scripts.material_index import classify_orientation, compute_aspect_ratio
+        default_orientation = classify_orientation(ref_size[0], ref_size[1])
+        default_aspect = compute_aspect_ratio(ref_size[0], ref_size[1])
+
     for idx, shot in enumerate(shots):
         dur_sec = (shot.get("end", 30) - shot.get("start", 0)) / fps
         c = parsed_contracts[idx] if parsed_contracts else None
+        shot_target = dict(shot)
+        if default_orientation and default_orientation != "unknown" and not shot_target.get("target_orientation"):
+            shot_target["target_orientation"] = default_orientation
+        if default_aspect is not None and not shot_target.get("target_aspect_ratio"):
+            shot_target["target_aspect_ratio"] = default_aspect
         cands = []
         best_rejected = None
         for asset in assets:
@@ -99,7 +112,7 @@ def compose(
                             }
                         if not allow_forced_fill:
                             continue
-                score = score_candidate(shot, w, preset=preset)
+                score = score_candidate(shot_target, w, preset=preset)
                 if not math.isfinite(score):
                     continue
                 w["score"] = round(

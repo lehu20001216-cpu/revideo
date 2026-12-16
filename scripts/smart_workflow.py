@@ -1,13 +1,29 @@
-"""smart_workflow.py - 智能工作流 CLI、状态审批与决策管理 (M3)"""
+"""smart_workflow.py - 智能工作流 CLI、三模式素材编排、状态审批与决策管理 (M3)"""
 
+import argparse
 import copy
 import json
+import os
+import sys
+import tempfile
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
-from scripts.shot_contract import ShotContract, validate_contracts, evaluate_match_cut_transition
-from scripts.gap_analyzer import MaterialDeficitError, evaluate_contract_match
-from scripts.smart_match import enumerate_windows
+_REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from scripts.asset_sourcing import AssetProvider, AssetSourcer, build_default_providers
+from scripts.gap_analyzer import (
+    MaterialDeficitError,
+    analyze_reference_coverage,
+    evaluate_contract_match,
+    generate_capture_task_sheet,
+)
+from scripts.material_index import CURRENT_SCHEMA_VERSION, build_index, load_index
+from scripts.shot_contract import ShotContract, evaluate_match_cut_transition, validate_contracts
+from scripts.smart_compose import compose
+from scripts.smart_match import enumerate_windows, propose
 
 from scripts.smart_schema import (
     fingerprint_render_plan,
@@ -15,6 +31,27 @@ from scripts.smart_schema import (
     validate_decisions,
     validate_source_events,
 )
+
+ASSET_MODES = ("local", "hybrid", "sourced")
+
+
+def _write_json_atomic(path: Path, payload: Any) -> None:
+    """以同目录临时文件 + os.replace 方式原子写入 JSON，异常时清理临时文件。"""
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_fd, tmp_name = tempfile.mkstemp(
+        dir=str(out_path.parent),
+        prefix=f".{out_path.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(tmp_fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2, ensure_ascii=False)
+        os.replace(tmp_path, out_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def build_proposed_plan(events: Dict[str, Any], candidates: Dict[str, Any]) -> Dict[str, Any]:
@@ -186,3 +223,298 @@ def approve(
         "approval_sha256": fp
     }
     return approved
+
+
+def _serialize_gap_report(report: Dict[str, Any]) -> Dict[str, Any]:
+    """将 gap 报告中的 ShotContract 实例转换为可 JSON 序列化的字典副本。"""
+    def _clean_item(item: Dict[str, Any]) -> Dict[str, Any]:
+        out = dict(item)
+        if hasattr(out.get("contract"), "to_dict"):
+            out["contract"] = out["contract"].to_dict()
+        return out
+
+    cleaned = dict(report)
+    for key in ("gaps", "review_required", "matched_shots"):
+        if isinstance(cleaned.get(key), list):
+            cleaned[key] = [_clean_item(i) for i in cleaned[key]]
+    return cleaned
+
+
+def run_smart_workflow(
+    events: Dict[str, Any],
+    asset_mode: str = "hybrid",
+    media_roots: Optional[Sequence[str]] = None,
+    index: Optional[Dict[str, Any]] = None,
+    index_path: Optional[str] = None,
+    download_dir: Optional[str] = None,
+    providers: Optional[Sequence[AssetProvider]] = None,
+    provider_names: Optional[Sequence[str]] = None,
+    catalog_dir: Optional[str] = None,
+    catalog_manifest: Optional[str] = None,
+    offline: bool = False,
+    min_match_score: float = 0.55,
+    contract_threshold: float = 0.60,
+    auto_verify_sourced: bool = False,
+    use_compose: bool = False,
+    top_k: int = 3,
+    beam_width: int = 8,
+    preset: str = "default",
+    allow_forced_fill: bool = False,
+    task_sheet_out: Optional[str] = None,
+    sourcing_plan_out: Optional[str] = None,
+) -> Dict[str, Any]:
+    """端到端智能复刻工作流编排，统一支持三种素材模式：
+    - local: 仅使用本地素材池，不触发自动检索；
+    - hybrid: 先匹配本地素材，仅对缺口镜头自动检索/下载并回写索引；
+    - sourced: 无需本地素材池，按参考片需求自动检索/下载全部所需镜头并索引组接。
+
+    所有模式均严格保留 proposed -> approve 审批门禁，绝不自动放行渲染。
+    """
+    mode = str(asset_mode or "hybrid").strip().lower()
+    if mode not in ASSET_MODES:
+        raise ValueError(f"Unsupported asset_mode '{asset_mode}', expected one of {ASSET_MODES}")
+
+    validate_source_events(events)
+
+    # 1. 初始化素材索引
+    effective_index_path: Optional[str] = index_path
+    if mode == "sourced":
+        current_index: Dict[str, Any] = {
+            "schema_version": CURRENT_SCHEMA_VERSION,
+            "assets": [],
+        }
+    elif index is not None:
+        current_index = copy.deepcopy(index)
+    elif media_roots:
+        roots = [str(r) for r in media_roots if r]
+        effective_index_path = index_path or str(Path(download_dir or ".") / "material_index.json")
+        current_index = build_index(roots, effective_index_path, events=events)
+    elif index_path and Path(index_path).is_file():
+        current_index = load_index(index_path)
+    else:
+        current_index = {
+            "schema_version": CURRENT_SCHEMA_VERSION,
+            "assets": [],
+        }
+
+    # 2. 初始覆盖率与缺口分析
+    initial_gaps = analyze_reference_coverage(
+        events,
+        current_index,
+        contract_threshold=contract_threshold,
+        min_match_score=min_match_score,
+        preset=preset,
+    )
+
+    # 3. 缺口驱动自动素材获取（hybrid / sourced）
+    sourcing_report: Optional[Dict[str, Any]] = None
+    if mode in ("hybrid", "sourced") and initial_gaps.get("gap_count", 0) > 0:
+        active_providers = (
+            list(providers)
+            if providers is not None
+            else build_default_providers(
+                provider_names=provider_names,
+                catalog_dir=catalog_dir,
+                catalog_manifest=catalog_manifest,
+                offline=offline,
+            )
+        )
+        sourcer = AssetSourcer(
+            providers=active_providers,
+            download_dir=download_dir,
+            offline=offline,
+            auto_verify_sourced=auto_verify_sourced,
+        )
+        current_index, sourcing_report = sourcer.source_for_gaps(
+            initial_gaps,
+            events,
+            current_index,
+            index_path=effective_index_path,
+            sourcing_plan_out=sourcing_plan_out,
+        )
+
+    # 4. 获取后复查覆盖率
+    final_gaps = (
+        analyze_reference_coverage(
+            events,
+            current_index,
+            contract_threshold=contract_threshold,
+            min_match_score=min_match_score,
+            preset=preset,
+        )
+        if sourcing_report is not None
+        else initial_gaps
+    )
+
+    # 5. 若仍有缺口或待复核且未授权强剪，优雅阻断并返回完整诊断
+    if final_gaps["status"] != "PASSED" and not allow_forced_fill:
+        sheet_path: Optional[str] = None
+        if task_sheet_out and final_gaps.get("mode") == "contract":
+            generate_capture_task_sheet(final_gaps, Path(task_sheet_out))
+            sheet_path = str(task_sheet_out)
+        status_label = "review_required" if final_gaps["status"] == "REVIEW_REQUIRED" else "blocked"
+        return {
+            "status": status_label,
+            "asset_mode": mode,
+            "index": current_index,
+            "initial_gaps": _serialize_gap_report(initial_gaps),
+            "sourcing_report": sourcing_report,
+            "final_gaps": _serialize_gap_report(final_gaps),
+            "task_sheet_path": sheet_path,
+            "candidates": None,
+            "proposed": None,
+        }
+
+    # 6. 生成候选推荐 / 波束搜索组接方案（状态始终为 proposed）
+    if use_compose:
+        proposed = compose(
+            events,
+            current_index,
+            beam_width=beam_width,
+            top_k=top_k,
+            preset=preset,
+            allow_forced_fill=allow_forced_fill,
+            task_sheet_out=task_sheet_out,
+        )
+        candidates = {
+            "schema_version": CURRENT_SCHEMA_VERSION,
+            "slots": [
+                {
+                    "shot_id": s["id"],
+                    "candidates": s.get("candidates", []),
+                }
+                for s in proposed.get("shots", [])
+            ],
+        }
+        proposed["smart_workflow"] = {
+            "schema_version": CURRENT_SCHEMA_VERSION,
+            "status": "proposed",
+            "mode": events.get("mode", "reference"),
+            "asset_mode": mode,
+            "source_events_sha256": fingerprint_render_plan(events),
+            "approval_sha256": None,
+        }
+    else:
+        candidates = propose(
+            events,
+            current_index,
+            top_k=top_k,
+            contract_threshold=contract_threshold,
+        )
+        proposed = build_proposed_plan(events, candidates)
+        proposed["smart_workflow"]["mode"] = events.get("mode", "reference")
+        proposed["smart_workflow"]["asset_mode"] = mode
+
+    return {
+        "status": "ready",
+        "asset_mode": mode,
+        "index": current_index,
+        "initial_gaps": _serialize_gap_report(initial_gaps),
+        "sourcing_report": sourcing_report,
+        "final_gaps": _serialize_gap_report(final_gaps),
+        "candidates": candidates,
+        "proposed": proposed,
+    }
+
+
+def _build_cli_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="revideo 智能工作流：支持 local / hybrid / sourced 三模式素材匹配与自动补缺。"
+    )
+    parser.add_argument("--events", required=True, help="参考片事件表 events.json 路径")
+    parser.add_argument(
+        "--asset-mode",
+        choices=ASSET_MODES,
+        default="hybrid",
+        help="素材获取模式：local（仅本地）、hybrid（本地优先+缺口自动检索）、sourced（完全自动检索）",
+    )
+    parser.add_argument(
+        "--media-root",
+        action="append",
+        default=[],
+        help="本地素材目录（可重复指定多个；sourced 模式下可省略）",
+    )
+    parser.add_argument("--index", help="已有或目标素材索引 index.json 路径")
+    parser.add_argument("--download-dir", help="自动获取素材的本地保存目录")
+    parser.add_argument(
+        "--provider",
+        action="append",
+        default=[],
+        help="启用的素材提供者（如 pexels、pixabay、local_catalog，可重复指定）",
+    )
+    parser.add_argument("--catalog-dir", help="离线本地素材库目录（用于 local_catalog 提供者）")
+    parser.add_argument("--catalog-manifest", help="离线素材清单 JSON（用于 local_catalog 提供者）")
+    parser.add_argument("--offline", action="store_true", help="强制离线模式（不访问外部 API，缺口输出采购/补录计划）")
+    parser.add_argument("--min-match-score", type=float, default=0.55, help="无契约模式下的本地最低匹配分阈值")
+    parser.add_argument("--contract-threshold", type=float, default=0.60, help="契约模式下的语义匹配阈值")
+    parser.add_argument("--auto-verify-sourced", action="store_true", help="将自动获取的素材标记为已核验以通过契约门禁")
+    parser.add_argument("--compose", action="store_true", help="使用波束搜索全局组接（compose）替代逐镜推荐（propose）")
+    parser.add_argument("--top-k", type=int, default=3, help="每镜保留候选数量")
+    parser.add_argument("--beam-width", type=int, default=8, help="波束搜索宽度（启用 --compose 时有效）")
+    parser.add_argument("--preset", default="default", help="打分预设（default / travelogue）")
+    parser.add_argument("--allow-forced-fill", action="store_true", help="显式授权在存在缺口时降级强行填充")
+    parser.add_argument("--out-dir", required=True, help="输出目录（写入 proposed/candidates/report 等产物）")
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = _build_cli_parser()
+    args = parser.parse_args(argv)
+
+    events_path = Path(args.events)
+    events = json.loads(events_path.read_text(encoding="utf-8"))
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    index_path = args.index or str(out_dir / "material_index.json")
+    download_dir = args.download_dir or str(out_dir / "sourced_assets")
+    task_sheet_out = str(out_dir / "capture_task_sheet.md")
+    sourcing_plan_out = str(out_dir / "sourcing_plan.json")
+
+    result = run_smart_workflow(
+        events=events,
+        asset_mode=args.asset_mode,
+        media_roots=args.media_root or None,
+        index_path=index_path,
+        download_dir=download_dir,
+        provider_names=args.provider or None,
+        catalog_dir=args.catalog_dir,
+        catalog_manifest=args.catalog_manifest,
+        offline=args.offline,
+        min_match_score=args.min_match_score,
+        contract_threshold=args.contract_threshold,
+        auto_verify_sourced=args.auto_verify_sourced,
+        use_compose=args.compose,
+        top_k=args.top_k,
+        beam_width=args.beam_width,
+        preset=args.preset,
+        allow_forced_fill=args.allow_forced_fill,
+        task_sheet_out=task_sheet_out,
+        sourcing_plan_out=sourcing_plan_out,
+    )
+
+    if result.get("candidates") is not None:
+        _write_json_atomic(out_dir / "candidates.json", result["candidates"])
+    if result.get("proposed") is not None:
+        _write_json_atomic(out_dir / "events.proposed.json", result["proposed"])
+
+    summary = {
+        "status": result["status"],
+        "asset_mode": result["asset_mode"],
+        "initial_gaps": result["initial_gaps"],
+        "sourcing_report": result["sourcing_report"],
+        "final_gaps": result["final_gaps"],
+    }
+    _write_json_atomic(out_dir / "workflow_report.json", summary)
+    print(json.dumps({
+        "status": result["status"],
+        "asset_mode": result["asset_mode"],
+        "matched_count": result["final_gaps"]["matched_count"],
+        "gap_count": result["final_gaps"]["gap_count"],
+        "out_dir": str(out_dir),
+    }, ensure_ascii=False))
+    return 0 if result["status"] == "ready" else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
