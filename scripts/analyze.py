@@ -31,14 +31,169 @@ except ImportError:
     except ImportError:
         generate_rhythm_inspector = None
 
+from fractions import Fraction
+import shutil
+import tempfile
+
 SW = 192          # 测量用的缩小宽度
 DIFF_T = 18       # 像素亮度变化超过这个值算「变了」（0–255）
 
+_STANDARD_CFR_RATES = (24, 25, 30, 50, 60)
 
-def probe(v):
+
+def _probe_video_stream(v):
     out = subprocess.check_output(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_entries',
                                    'stream=width,height,r_frame_rate,avg_frame_rate,nb_frames', '-of', 'json', v])
-    s = json.loads(out)['streams'][0]
+    return json.loads(out)['streams'][0]
+
+
+def _has_audio_stream(v):
+    try:
+        out = subprocess.check_output(['ffprobe', '-v', 'error', '-select_streams', 'a:0',
+                                       '-show_entries', 'stream=codec_type', '-of', 'csv=p=0', v],
+                                      stderr=subprocess.DEVNULL)
+        return bool(out.strip())
+    except (subprocess.CalledProcessError, OSError):
+        return False
+
+
+def _choose_target_cfr(r_frame_rate, avg_frame_rate, target_fps=None):
+    """Select an exact CFR frame rate string for VFR normalization."""
+    if target_fps is not None:
+        if isinstance(target_fps, str):
+            raw = target_fps.strip()
+            if '/' in raw:
+                fr = Fraction(raw)
+                if fr <= 0:
+                    raise ValueError(f'非法 target_fps: {target_fps!r}')
+                return f'{fr.numerator}/{fr.denominator}'
+            val = float(raw)
+        else:
+            val = float(target_fps)
+        if not np.isfinite(val) or val <= 0:
+            raise ValueError(f'非法 target_fps: {target_fps!r}')
+        if abs(val - round(val)) < 1e-6:
+            return str(int(round(val)))
+        return f'{val:.6f}'.rstrip('0').rstrip('.')
+
+    def _safe_frac(expr):
+        try:
+            if not expr or expr == '0/0':
+                return None
+            fr = Fraction(str(expr))
+            return fr if fr > 0 else None
+        except (ValueError, ZeroDivisionError):
+            return None
+
+    r_fr = _safe_frac(r_frame_rate)
+    a_fr = _safe_frac(avg_frame_rate)
+
+    if r_fr is not None and 1.0 <= float(r_fr) <= 120.0:
+        if a_fr is None or (0.5 <= float(r_fr) / float(a_fr) <= 2.0):
+            return f'{r_fr.numerator}/{r_fr.denominator}' if r_fr.denominator != 1 else str(r_fr.numerator)
+
+    if a_fr is not None:
+        af = float(a_fr)
+        nearest = min(_STANDARD_CFR_RATES, key=lambda std: abs(std - af))
+        if abs(nearest - af) / float(nearest) <= 0.15:
+            return str(nearest)
+        return str(max(1, int(round(af))))
+
+    return '30'
+
+
+def normalize_vfr_to_cfr(src, out_path, target_fps=None):
+    """检测输入是否为 VFR；若为 VFR（或显式指定 target_fps）则转码为精确 CFR 与采样对齐音轨。
+
+    返回规范化后的文件路径（字符串）。若源已为精确 CFR 且未指定 target_fps，则直接复制到 out_path（或原路返回）。
+    """
+    src_str = os.path.abspath(str(src))
+    out_str = os.path.abspath(str(out_path))
+    s = _probe_video_stream(src_str)
+    is_vfr = s.get('r_frame_rate') != s.get('avg_frame_rate')
+    if not is_vfr and target_fps is None:
+        if src_str != out_str:
+            os.makedirs(os.path.dirname(out_str) or '.', exist_ok=True)
+            shutil.copy2(src_str, out_str)
+        return out_str
+
+    fps_str = _choose_target_cfr(s.get('r_frame_rate'), s.get('avg_frame_rate'), target_fps=target_fps)
+    timescale = max(1000, int(round(float(Fraction(fps_str)) * 1000)))
+    out_dir = os.path.dirname(out_str) or '.'
+    os.makedirs(out_dir, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=out_dir, prefix='.norm_cfr_', suffix='.mp4')
+    os.close(fd)
+    tmp_aligned = None
+    try:
+        has_audio = _has_audio_stream(src_str)
+        cmd = [
+            'ffmpeg', '-v', 'error', '-y',
+            '-i', src_str,
+            '-map', '0:v:0',
+            '-vf', f'fps={fps_str},setpts=PTS-STARTPTS',
+            '-fps_mode', 'cfr', '-r', fps_str,
+            '-video_track_timescale', str(timescale),
+            '-c:v', 'libx264', '-crf', '14', '-pix_fmt', 'yuv420p',
+        ]
+        if has_audio:
+            cmd.extend([
+                '-map', '0:a:0',
+                '-af', 'aresample=async=1:first_pts=0,apad',
+                '-c:a', 'aac', '-b:a', '192k',
+                '-shortest',
+            ])
+        else:
+            cmd.append('-an')
+        cmd.append(tmp_name)
+        subprocess.run(cmd, check=True)
+        # 核验输出确实为精确 CFR 且音视频时长对齐（<= 25ms）
+        probe_doc = json.loads(subprocess.check_output([
+            'ffprobe', '-v', 'error', '-show_streams', '-of', 'json', tmp_name,
+        ]))
+        streams = probe_doc.get('streams') or []
+        out_s = next((st for st in streams if st.get('codec_type') == 'video'), None)
+        if out_s is None or out_s.get('r_frame_rate') != out_s.get('avg_frame_rate'):
+            raise RuntimeError(
+                f"VFR 规范化后仍非 CFR: {out_s.get('r_frame_rate') if out_s else None} vs "
+                f"{out_s.get('avg_frame_rate') if out_s else None}"
+            )
+        if has_audio:
+            out_a = next((st for st in streams if st.get('codec_type') == 'audio'), None)
+            v_dur = float(out_s['duration']) if out_s.get('duration') is not None else None
+            a_dur = float(out_a['duration']) if (out_a and out_a.get('duration') is not None) else None
+            if v_dur is not None and (a_dur is None or abs(a_dur - v_dur) * 1000.0 > 25.0):
+                fd2, tmp_aligned = tempfile.mkstemp(dir=out_dir, prefix='.norm_cfr_av_', suffix='.mp4')
+                os.close(fd2)
+                subprocess.run([
+                    'ffmpeg', '-v', 'error', '-y',
+                    '-i', tmp_name,
+                    '-i', src_str,
+                    '-map', '0:v:0', '-c:v', 'copy',
+                    '-video_track_timescale', str(timescale),
+                    '-map', '1:a:0',
+                    '-af', f'aresample=async=1:first_pts=0,apad,atrim=0:{v_dur:.6f},asetpts=PTS-STARTPTS',
+                    '-c:a', 'aac', '-b:a', '192k',
+                    tmp_aligned,
+                ], check=True)
+                os.replace(tmp_aligned, tmp_name)
+                tmp_aligned = None
+                out_s2 = _probe_video_stream(tmp_name)
+                if out_s2.get('r_frame_rate') != out_s2.get('avg_frame_rate'):
+                    raise RuntimeError(
+                        f"VFR 音频对齐重封装后非 CFR: {out_s2.get('r_frame_rate')} vs {out_s2.get('avg_frame_rate')}"
+                    )
+        os.replace(tmp_name, out_str)
+        return out_str
+    except Exception:
+        if tmp_aligned and os.path.exists(tmp_aligned):
+            os.unlink(tmp_aligned)
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
+
+
+def probe(v):
+    s = _probe_video_stream(v)
     if s['r_frame_rate'] != s['avg_frame_rate']:
         raise SystemExit(f"可变帧率 {s['r_frame_rate']} vs {s['avg_frame_rate']}：先 ffmpeg -fps_mode cfr 转恒定帧率再拆")
     a, b = map(int, s['r_frame_rate'].split('/'))
@@ -240,23 +395,35 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('video'); ap.add_argument('out')
     ap.add_argument('--rea'); ap.add_argument('--song')
+    ap.add_argument('--normalize-vfr', action='store_true', default=False,
+                    help='检测到可变帧率（VFR）时自动转码为精确恒定帧率（CFR）后再分析')
+    ap.add_argument('--target-fps', default=None,
+                    help='配合 --normalize-vfr 指定目标 CFR 帧率（如 30 或 30000/1001）')
     ap.add_argument('--inspect', action='store_true', default=True, help='自动生成音画同轴走带卡点可视化检验页面')
     ap.add_argument('--no-inspect', dest='inspect', action='store_false', help='跳过生成可视化检验页面')
     o = ap.parse_args()
     os.makedirs(o.out, exist_ok=True)
-    W, H, fps, fps_str = probe(o.video)
-    g = gray_frames(o.video, W, H)
+    video_path = o.video
+    vfr_normalized = False
+    if o.normalize_vfr:
+        stream_info = _probe_video_stream(o.video)
+        if stream_info.get('r_frame_rate') != stream_info.get('avg_frame_rate') or o.target_fps is not None:
+            norm_path = os.path.join(o.out, 'normalized_cfr.mp4')
+            video_path = normalize_vfr_to_cfr(o.video, norm_path, target_fps=o.target_fps)
+            vfr_normalized = True
+    W, H, fps, fps_str = probe(video_path)
+    g = gray_frames(video_path, W, H)
     n, k = len(g), W / SW
     area, boxes, peak = change_signal(g)
     peaks, onsets, cont, score = detect_events(area, peak)
 
-    sd = scenedetect_cuts(o.video, gray=g, area=area)
+    sd = scenedetect_cuts(video_path, gray=g, area=area)
     if o.rea:
         cuts = [s['start_frame'] for s in json.load(open(o.rea, encoding='utf-8'))['shots']][1:]
         cut_src = 'rea-video'
     else:
         cuts, cut_src = sd, 'scenedetect'
-    tempo, dr, env_at = drums(o.video, fps)
+    tempo, dr, env_at = drums(video_path, fps)
     df = np.array([d['f'] for d in dr]) if dr else np.array([10 ** 9])
 
     bounds = [0] + cuts + [n]
@@ -280,9 +447,9 @@ def main():
                        'drum_env': env,
                        'shot': shot_of(f), 'role': ''})
 
-    off = song_offset(o.video, o.song) if o.song else None
+    off = song_offset(video_path, o.song) if o.song else None
     doc = {
-        'version': 1, 'ref': os.path.abspath(o.video), 'fps': fps, 'fps_str': fps_str, 'frames': n, 'size': [W, H],
+        'version': 1, 'ref': os.path.abspath(video_path), 'fps': fps, 'fps_str': fps_str, 'frames': n, 'size': [W, H],
         'tools': tool_versions(),
         'music': {'bpm': tempo, 'drums': dr, 'song': o.song and os.path.abspath(o.song),
                   'song_offset': off and off[0], 'song_corr': off and off[1]},
@@ -291,6 +458,9 @@ def main():
                   for j, (a, b) in enumerate(zip(bounds, bounds[1:]))],
         'events': events, 'continuous': cont, 'tracks': {},
     }
+    if vfr_normalized:
+        doc['vfr_normalized'] = True
+        doc['original_ref'] = os.path.abspath(o.video)
     try:
         attach(doc, o.out, o.rea)
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
