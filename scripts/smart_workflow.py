@@ -3,7 +3,9 @@
 import argparse
 import copy
 import json
+import os
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -31,6 +33,25 @@ from scripts.smart_schema import (
 )
 
 ASSET_MODES = ("local", "hybrid", "sourced")
+
+
+def _write_json_atomic(path: Path, payload: Any) -> None:
+    """以同目录临时文件 + os.replace 方式原子写入 JSON，异常时清理临时文件。"""
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_fd, tmp_name = tempfile.mkstemp(
+        dir=str(out_path.parent),
+        prefix=f".{out_path.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(tmp_fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2, ensure_ascii=False)
+        os.replace(tmp_path, out_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def build_proposed_plan(events: Dict[str, Any], candidates: Dict[str, Any]) -> Dict[str, Any]:
@@ -473,15 +494,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
 
     if result.get("candidates") is not None:
-        (out_dir / "candidates.json").write_text(
-            json.dumps(result["candidates"], indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
+        _write_json_atomic(out_dir / "candidates.json", result["candidates"])
     if result.get("proposed") is not None:
-        (out_dir / "events.proposed.json").write_text(
-            json.dumps(result["proposed"], indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
+        _write_json_atomic(out_dir / "events.proposed.json", result["proposed"])
 
     summary = {
         "status": result["status"],
@@ -490,10 +505,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "sourcing_report": result["sourcing_report"],
         "final_gaps": result["final_gaps"],
     }
-    (out_dir / "workflow_report.json").write_text(
-        json.dumps(summary, indent=2, ensure_ascii=False),
-        encoding="utf-8",
-    )
+    _write_json_atomic(out_dir / "workflow_report.json", summary)
     print(json.dumps({
         "status": result["status"],
         "asset_mode": result["asset_mode"],

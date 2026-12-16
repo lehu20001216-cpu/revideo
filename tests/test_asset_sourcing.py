@@ -319,6 +319,102 @@ class TestAssetMatchingAndSourcing(unittest.TestCase):
         self.assertEqual(p_cands[0].provider, "pixabay")
         self.assertIn("snow", p_cands[0].tags)
 
+    def test_exact_duration_stock_clips_accepted_and_scored(self):
+        class _FakeHTTPResp(io.BytesIO):
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        # 3.0s 镜头 (90 frames @ 30fps)
+        events = {"fps": 30.0, "fps_str": "30/1", "size": [1280, 720], "shots": []}
+        req = build_shot_requirement(
+            {"id": 1, "start": 0, "end": 90, "target_scene": "snow_mountain"},
+            events=events,
+        )
+        self.assertEqual(req.duration_seconds, 3.0)
+        self.assertEqual(req.min_duration_seconds, 3.0)
+        q = build_search_query(req)
+        self.assertEqual(q.min_duration, 3.0)
+
+        # Pexels: 包含 3.0s 精确时长素材与 2.5s 过短素材
+        pexels = PexelsVideoProvider(api_key="test-key")
+        fake_pexels_resp = json.dumps({
+            "videos": [
+                {
+                    "id": 301,
+                    "duration": 2.5,
+                    "width": 1280,
+                    "height": 720,
+                    "url": "https://www.pexels.com/video/301/",
+                    "user": {"name": "TooShort"},
+                    "video_files": [
+                        {"file_type": "video/mp4", "width": 1280, "height": 720, "fps": 30, "link": "https://cdn.example/v301.mp4"}
+                    ],
+                },
+                {
+                    "id": 302,
+                    "duration": 3,
+                    "width": 1280,
+                    "height": 720,
+                    "url": "https://www.pexels.com/video/302/",
+                    "user": {"name": "ExactDur"},
+                    "video_files": [
+                        {"file_type": "video/mp4", "width": 1280, "height": 720, "fps": 30, "link": "https://cdn.example/v302.mp4"}
+                    ],
+                },
+            ]
+        }).encode("utf-8")
+        with patch("urllib.request.urlopen", return_value=_FakeHTTPResp(fake_pexels_resp)):
+            pexels_cands = pexels.search(q, limit=5)
+        self.assertEqual([c.provider_asset_id for c in pexels_cands], ["302"])
+        self.assertGreater(score_sourced_candidate(req, pexels_cands[0]), 0.8)
+
+        # Pixabay: 包含 3.0s 精确时长素材与 2.0s 过短素材
+        pixabay = PixabayVideoProvider(api_key="test-key")
+        fake_pixabay_resp = json.dumps({
+            "hits": [
+                {
+                    "id": 401,
+                    "duration": 2,
+                    "tags": "snow, mountain",
+                    "user": "TooShort",
+                    "pageURL": "https://pixabay.com/videos/401/",
+                    "videos": {
+                        "medium": {"url": "https://cdn.example/p401.mp4", "width": 1280, "height": 720}
+                    },
+                },
+                {
+                    "id": 402,
+                    "duration": 3,
+                    "tags": "snow, mountain",
+                    "user": "ExactDur",
+                    "pageURL": "https://pixabay.com/videos/402/",
+                    "videos": {
+                        "medium": {"url": "https://cdn.example/p402.mp4", "width": 1280, "height": 720}
+                    },
+                },
+            ]
+        }).encode("utf-8")
+        with patch("urllib.request.urlopen", return_value=_FakeHTTPResp(fake_pixabay_resp)):
+            pixabay_cands = pixabay.search(q, limit=5)
+        self.assertEqual([c.provider_asset_id for c in pixabay_cands], ["402"])
+        self.assertGreater(score_sourced_candidate(req, pixabay_cands[0]), 0.8)
+
+        # score_sourced_candidate 仍拒绝严格短于 shot 时长的素材
+        short_cand = SourcedAssetCandidate(
+            provider="pexels",
+            provider_asset_id="short",
+            title="snow mountain",
+            download_url="https://cdn.example/short.mp4",
+            duration_seconds=2.95,
+            width=1280,
+            height=720,
+            orientation="landscape",
+            tags=["snow", "mountain"],
+        )
+        self.assertEqual(score_sourced_candidate(req, short_cand), 0.0)
+
     def test_offline_and_network_error_fallback(self):
         events = {
             "mode": "reference", "fps": 30.0, "fps_str": "30/1", "frames": 60, "size": [320, 180],

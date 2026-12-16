@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import tempfile
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 import urllib.error
 import urllib.parse
@@ -52,6 +53,25 @@ _STOP_TOKENS = {"", "any", "unknown", "none", "static", "default", "scenic_neutr
 def _sanitize_filename(value: str, default: str = "asset") -> str:
     cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", str(value or "").strip()).strip("._-")
     return cleaned[:80] if cleaned else default
+
+
+def _write_json_atomic(path: Path, payload: Any) -> None:
+    """以同目录临时文件 + os.replace 方式原子写入 JSON，异常时清理临时文件。"""
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_fd, tmp_name = tempfile.mkstemp(
+        dir=str(out_path.parent),
+        prefix=f".{out_path.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(tmp_fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2, ensure_ascii=False)
+        os.replace(tmp_path, out_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def _split_tokens(value: Any) -> List[str]:
@@ -230,7 +250,7 @@ def build_shot_requirement(
     return AssetRequirement(
         shot_id=shot_id,
         duration_seconds=round(dur_sec, 4),
-        min_duration_seconds=round(max(dur_sec, dur_sec + 0.25), 4),
+        min_duration_seconds=round(dur_sec, 4),
         orientation=str(orientation).lower(),
         aspect_ratio=aspect_ratio,
         min_width=ref_w,
@@ -298,12 +318,12 @@ def build_search_query(requirement: AssetRequirement) -> SearchQuery:
 
 def score_sourced_candidate(requirement: AssetRequirement, candidate: SourcedAssetCandidate) -> float:
     """根据时长、画面方向、分辨率与关键词/标签重合度对检索候选进行综合打分。"""
-    if candidate.duration_seconds < requirement.duration_seconds:
+    if candidate.duration_seconds + 1e-6 < requirement.duration_seconds:
         return 0.0
 
     # 1. 时长充裕度（避免过短，也避免超长素材）
     dur_ratio = candidate.duration_seconds / max(requirement.duration_seconds, 0.1)
-    if 1.0 <= dur_ratio <= 8.0:
+    if (1.0 - 1e-6) <= dur_ratio <= 8.0:
         dur_score = 1.0
     elif dur_ratio <= 20.0:
         dur_score = 0.85
@@ -454,7 +474,7 @@ class PexelsVideoProvider(AssetProvider):
         candidates: List[SourcedAssetCandidate] = []
         for item in payload.get("videos", []):
             duration = float(item.get("duration") or 0.0)
-            if duration < query.min_duration:
+            if duration + 1e-6 < query.min_duration:
                 continue
             video_files = [
                 vf for vf in item.get("video_files", [])
@@ -527,7 +547,7 @@ class PixabayVideoProvider(AssetProvider):
         candidates: List[SourcedAssetCandidate] = []
         for item in payload.get("hits", []):
             duration = float(item.get("duration") or 0.0)
-            if duration < query.min_duration:
+            if duration + 1e-6 < query.min_duration:
                 continue
             videos_map = item.get("videos") or {}
             chosen = None
@@ -988,8 +1008,7 @@ class AssetSourcer:
 
         if sourcing_plan_out and manual_plan:
             plan_path = Path(sourcing_plan_out)
-            plan_path.parent.mkdir(parents=True, exist_ok=True)
-            plan_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+            _write_json_atomic(plan_path, report)
             report["sourcing_plan_path"] = str(plan_path)
 
         return updated_index, report
