@@ -1594,6 +1594,35 @@ def _render_segment_opencv(
     os.replace(str(tmp_path), str(output_path))
 
 
+def _probe_video_stream_duration(media_path: Union[str, Path], default: float = 0.0) -> float:
+    """Return exact video stream duration in seconds (avoiding AAC priming padding in container duration)."""
+    p = Path(media_path)
+    if not p.is_file():
+        return float(default)
+    if shutil.which("ffprobe") is not None:
+        try:
+            res = subprocess.run(
+                [
+                    "ffprobe", "-v", "error",
+                    "-select_streams", "v:0",
+                    "-show_entries", "stream=duration",
+                    "-of", "csv=p=0",
+                    str(p),
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=False,
+            )
+            if res.returncode == 0 and (res.stdout or "").strip():
+                val = float(res.stdout.strip().splitlines()[0])
+                if val > 0 and np.isfinite(val):
+                    return val
+        except (OSError, ValueError, IndexError):
+            pass
+    return _probe_media_duration(p, default=default)
+
+
 def _render_segment_ffmpeg(
     asset_path: Optional[str],
     output_path: Path,
@@ -1609,25 +1638,45 @@ def _render_segment_ffmpeg(
 
     tmp_path = output_path.with_name(f".tmp_{os.getpid()}_{output_path.name}")
     duration_s = num_frames / float(fps)
-    vf = f"scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},setsar=1"
+    fps_str = str(int(round(fps))) if abs(fps - round(fps)) < 1e-6 else f"{fps:.6f}".rstrip("0").rstrip(".")
+    gop = max(1, int(num_frames))
+    timescale = max(1000, int(round(float(fps) * 1000)))
+    vf = (
+        f"fps={fps_str},setpts=PTS-STARTPTS,"
+        f"scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,"
+        f"crop={width}:{height},setsar=1"
+    )
+    v_enc = [
+        "-c:v", "libx264",
+        "-profile:v", "high",
+        "-level:v", "4.1",
+        "-crf", "16",
+        "-pix_fmt", "yuv420p",
+        "-g", str(gop),
+        "-keyint_min", str(gop),
+        "-sc_threshold", "0",
+        "-force_key_frames", "expr:eq(n,0)",
+        "-fps_mode", "cfr",
+        "-r", fps_str,
+        "-video_track_timescale", str(timescale),
+    ]
 
     try:
         if not asset_path or not Path(asset_path).is_file():
             cmd = [
                 "ffmpeg", "-v", "error", "-y",
-                "-f", "lavfi", "-i", f"color=c=0x202228:s={width}x{height}:d={duration_s:.4f}:r={fps}",
+                "-f", "lavfi", "-i", f"color=c=0x202228:s={width}x{height}:d={duration_s:.6f}:r={fps_str}",
                 "-frames:v", str(num_frames),
-                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "28", "-pix_fmt", "yuv420p", "-an",
+                *v_enc, "-an",
                 str(tmp_path),
             ]
         elif _is_image_file(Path(asset_path)):
             cmd = [
                 "ffmpeg", "-v", "error", "-y",
-                "-loop", "1", "-i", str(asset_path),
+                "-loop", "1", "-framerate", fps_str, "-i", str(asset_path),
                 "-frames:v", str(num_frames),
                 "-vf", vf,
-                "-r", str(fps),
-                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "28", "-pix_fmt", "yuv420p", "-an",
+                *v_enc, "-an",
                 str(tmp_path),
             ]
         else:
@@ -1636,15 +1685,17 @@ def _render_segment_ffmpeg(
                 cmd = [
                     "ffmpeg", "-v", "error", "-y",
                     "-stream_loop", "-1",
-                    "-ss", f"{max(0.0, asset_time_s):.4f}",
+                    "-ss", f"{max(0.0, asset_time_s):.6f}",
                     "-i", str(asset_path),
                     "-map", "0:v:0",
                     "-map", "0:a:0",
                     "-frames:v", str(num_frames),
                     "-vf", vf,
-                    "-r", str(fps),
-                    "-af", f"aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,apad,atrim=0:{duration_s:.6f},asetpts=PTS-STARTPTS",
-                    "-c:v", "libx264", "-preset", "ultrafast", "-crf", "28", "-pix_fmt", "yuv420p",
+                    "-af", (
+                        f"aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,"
+                        f"aresample=async=1:first_pts=0,apad,atrim=0:{duration_s:.6f},asetpts=PTS-STARTPTS"
+                    ),
+                    *v_enc,
                     "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k",
                     "-t", f"{duration_s:.6f}",
                     str(tmp_path),
@@ -1653,12 +1704,11 @@ def _render_segment_ffmpeg(
                 cmd = [
                     "ffmpeg", "-v", "error", "-y",
                     "-stream_loop", "-1",
-                    "-ss", f"{max(0.0, asset_time_s):.4f}",
+                    "-ss", f"{max(0.0, asset_time_s):.6f}",
                     "-i", str(asset_path),
                     "-frames:v", str(num_frames),
                     "-vf", vf,
-                    "-r", str(fps),
-                    "-c:v", "libx264", "-preset", "ultrafast", "-crf", "28", "-pix_fmt", "yuv420p", "-an",
+                    *v_enc, "-an",
                     str(tmp_path),
                 ]
         subprocess.run(cmd, check=True)
@@ -1766,10 +1816,15 @@ def _mux_segment_audios_onto_video(
     seg_has_audio: Sequence[bool],
     output_path: Path,
 ) -> bool:
-    """Concatenate audio tracks from `segment_paths` (inserting silence for silent segments) and mux onto `video_path`."""
+    """Concatenate audio tracks from `segment_paths` in a single filtergraph pass and mux onto `video_path`.
+
+    Uses each segment's exact video stream duration and trims the concatenated audio to the
+    exact concatenated video duration so AAC priming drift never accumulates across segments.
+    """
     if shutil.which("ffmpeg") is None or not any(seg_has_audio):
         return False
 
+    total_video_dur = _probe_video_stream_duration(video_path, default=0.0)
     muxed_path = output_path.with_name(f".mux_{os.getpid()}_{output_path.name}")
     try:
         cmd: List[str] = ["ffmpeg", "-v", "error", "-y", "-i", str(video_path)]
@@ -1778,27 +1833,37 @@ def _mux_segment_audios_onto_video(
         next_in_idx = 1
 
         for i, (seg, has_a) in enumerate(zip(segment_paths, seg_has_audio)):
-            seg_dur = max(0.001, _probe_media_duration(seg, default=1.0))
+            seg_dur = max(0.001, _probe_video_stream_duration(seg, default=1.0))
             if has_a:
                 cmd.extend(["-i", str(seg)])
                 filter_parts.append(
                     f"[{next_in_idx}:a:0]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,"
-                    f"apad,atrim=0:{seg_dur:.6f},asetpts=PTS-STARTPTS[a{i}]"
+                    f"aresample=async=1:first_pts=0,apad,atrim=0:{seg_dur:.6f},asetpts=PTS-STARTPTS[a{i}]"
                 )
                 next_in_idx += 1
             else:
                 filter_parts.append(f"anullsrc=r=44100:cl=stereo:d={seg_dur:.6f}[a{i}]")
             concat_labels.append(f"[a{i}]")
 
-        filter_parts.append(f"{''.join(concat_labels)}concat=n={len(segment_paths)}:v=0:a=1[aout]")
+        if total_video_dur > 0:
+            filter_parts.append(
+                f"{''.join(concat_labels)}concat=n={len(segment_paths)}:v=0:a=1,"
+                f"apad,atrim=0:{total_video_dur:.6f},asetpts=PTS-STARTPTS[aout]"
+            )
+        else:
+            filter_parts.append(f"{''.join(concat_labels)}concat=n={len(segment_paths)}:v=0:a=1[aout]")
+
         cmd.extend([
             "-filter_complex", ";".join(filter_parts),
             "-map", "0:v:0",
             "-map", "[aout]",
             "-c:v", "copy",
             "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k",
-            str(muxed_path),
         ])
+        if total_video_dur > 0:
+            cmd.extend(["-t", f"{total_video_dur:.6f}"])
+        cmd.append(str(muxed_path))
+
         res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         if res.returncode == 0 and muxed_path.is_file():
             os.replace(str(muxed_path), str(output_path))
@@ -1809,6 +1874,139 @@ def _mux_segment_audios_onto_video(
         if muxed_path.exists():
             muxed_path.unlink()
     return False
+
+
+def verify_remux_invariants(
+    video_path: Union[str, Path],
+    expected_frames: Optional[int] = None,
+    expected_fps: Optional[Union[float, str]] = None,
+    max_av_drift_ms: float = 40.0,
+) -> Dict[str, Any]:
+    """Verify CFR, frame count, monotonic DTS (non_monotonic_dts == 0), and A/V duration drift."""
+    from fractions import Fraction
+
+    p = Path(video_path)
+    errors: List[str] = []
+    if not p.is_file():
+        return {
+            "ok": False,
+            "error": f"Video file not found: {p}",
+            "is_cfr": False,
+            "frames": 0,
+            "fps": 0.0,
+            "r_frame_rate": None,
+            "avg_frame_rate": None,
+            "video_duration": None,
+            "audio_duration": None,
+            "av_drift_ms": None,
+            "non_monotonic_dts": 0,
+            "errors": [f"file_not_found:{p}"],
+        }
+    if shutil.which("ffprobe") is None:
+        return {
+            "ok": False,
+            "error": "ffprobe not found on PATH",
+            "is_cfr": False,
+            "frames": 0,
+            "fps": 0.0,
+            "r_frame_rate": None,
+            "avg_frame_rate": None,
+            "video_duration": None,
+            "audio_duration": None,
+            "av_drift_ms": None,
+            "non_monotonic_dts": 0,
+            "errors": ["ffprobe_not_found"],
+        }
+
+    st_raw = subprocess.check_output([
+        "ffprobe", "-v", "error", "-count_frames",
+        "-show_streams", "-show_format", "-of", "json", str(p),
+    ])
+    st_doc = json.loads(st_raw)
+    streams = st_doc.get("streams") or []
+    v_stream = next((s for s in streams if s.get("codec_type") == "video"), None)
+    a_stream = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    if v_stream is None:
+        return {
+            "ok": False,
+            "error": "No video stream found",
+            "is_cfr": False,
+            "frames": 0,
+            "fps": 0.0,
+            "r_frame_rate": None,
+            "avg_frame_rate": None,
+            "video_duration": None,
+            "audio_duration": None,
+            "av_drift_ms": None,
+            "non_monotonic_dts": 0,
+            "errors": ["no_video_stream"],
+        }
+
+    nb_frames = int(v_stream.get("nb_read_frames") or v_stream.get("nb_frames") or 0)
+    r_str = str(v_stream.get("r_frame_rate") or "0/1")
+    a_str = str(v_stream.get("avg_frame_rate") or "0/1")
+    r_fr = Fraction(r_str)
+    a_fr = Fraction(a_str)
+    is_cfr = (r_fr == a_fr and r_fr > 0)
+    if not is_cfr:
+        errors.append(f"non_cfr:{r_str}!={a_str}")
+
+    if expected_frames is not None and nb_frames != int(expected_frames):
+        errors.append(f"frame_count:{nb_frames}!={int(expected_frames)}")
+
+    if expected_fps is not None:
+        if isinstance(expected_fps, str) and "/" in expected_fps:
+            exp_fr = Fraction(expected_fps)
+            fps_ok = (a_fr == exp_fr)
+        else:
+            exp_val = float(expected_fps)
+            fps_ok = abs(float(a_fr) - exp_val) <= 1e-3
+        if not fps_ok:
+            errors.append(f"fps_mismatch:{float(a_fr):.4f}!={expected_fps}")
+
+    fmt_dur_raw = (st_doc.get("format") or {}).get("duration")
+    v_dur = float(v_stream["duration"]) if v_stream.get("duration") is not None else (
+        float(fmt_dur_raw) if fmt_dur_raw is not None else None
+    )
+    a_dur = float(a_stream["duration"]) if (a_stream is not None and a_stream.get("duration") is not None) else None
+
+    av_drift_ms: Optional[float] = None
+    if v_dur is not None and a_dur is not None:
+        av_drift_ms = round(abs(a_dur - v_dur) * 1000.0, 3)
+        if av_drift_ms > float(max_av_drift_ms):
+            errors.append(f"av_drift:{av_drift_ms:.3f}ms>{float(max_av_drift_ms):.3f}ms")
+
+    # Check packet DTS monotonicity on video stream
+    pkt_raw = subprocess.check_output([
+        "ffprobe", "-v", "error", "-select_streams", "v:0",
+        "-show_entries", "packet=dts", "-of", "csv=p=0", str(p),
+    ], text=True)
+    dts_vals: List[int] = []
+    for line in pkt_raw.splitlines():
+        tok = line.strip().split(",")[0].strip()
+        if tok and tok != "N/A":
+            try:
+                dts_vals.append(int(tok))
+            except ValueError:
+                pass
+    non_monotonic_dts = sum(1 for i in range(1, len(dts_vals)) if dts_vals[i] <= dts_vals[i - 1])
+    if non_monotonic_dts > 0:
+        errors.append(f"non_monotonic_dts:{non_monotonic_dts}")
+
+    return {
+        "ok": len(errors) == 0,
+        "error": "; ".join(errors) if errors else None,
+        "is_cfr": is_cfr,
+        "frames": nb_frames,
+        "fps": round(float(a_fr), 6) if a_fr > 0 else 0.0,
+        "r_frame_rate": r_str,
+        "avg_frame_rate": a_str,
+        "video_duration": round(v_dur, 6) if v_dur is not None else None,
+        "audio_duration": round(a_dur, 6) if a_dur is not None else None,
+        "av_drift_ms": av_drift_ms,
+        "non_monotonic_dts": non_monotonic_dts,
+        "errors": errors,
+    }
 
 
 def reassemble_segments(
@@ -1864,60 +2062,30 @@ def reassemble_segments(
                     escaped = seg.as_posix().replace("'", "'\\''")
                     fh.write(f"file '{escaped}'\n")
 
-            if ext_audio_path is not None or not preserve_audio or not any_seg_audio:
-                cmd_copy = [
+            # Always concat video bit-exact via -c:v copy -an so untouched shots stay lossless
+            # and AAC priming padding never accumulates across concatenated segments.
+            cmd_copy = [
+                "ffmpeg", "-v", "error", "-y",
+                "-f", "concat", "-safe", "0", "-i", str(concat_file),
+                "-c:v", "copy", "-an", str(tmp_out),
+            ]
+            res = subprocess.run(cmd_copy, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            if res.returncode != 0:
+                cmd_reencode = [
                     "ffmpeg", "-v", "error", "-y",
                     "-f", "concat", "-safe", "0", "-i", str(concat_file),
-                    "-c:v", "copy", "-an", str(tmp_out),
+                    "-c:v", "libx264", "-profile:v", "high", "-level:v", "4.1",
+                    "-crf", "16", "-pix_fmt", "yuv420p", "-an",
+                    str(tmp_out),
                 ]
-                res = subprocess.run(cmd_copy, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                if res.returncode != 0:
-                    cmd_reencode = [
-                        "ffmpeg", "-v", "error", "-y",
-                        "-f", "concat", "-safe", "0", "-i", str(concat_file),
-                        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23", "-pix_fmt", "yuv420p", "-an",
-                        str(tmp_out),
-                    ]
-                    subprocess.run(cmd_reencode, check=True)
-                if ext_audio_path is not None and _mux_external_audio(tmp_out, ext_audio_path, out_p):
-                    return str(out_p)
-                os.replace(str(tmp_out), str(out_p))
-            elif all_seg_audio:
-                cmd_copy = [
-                    "ffmpeg", "-v", "error", "-y",
-                    "-f", "concat", "-safe", "0", "-i", str(concat_file),
-                    "-c", "copy", str(tmp_out),
-                ]
-                res = subprocess.run(cmd_copy, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                if res.returncode != 0:
-                    cmd_reencode = [
-                        "ffmpeg", "-v", "error", "-y",
-                        "-f", "concat", "-safe", "0", "-i", str(concat_file),
-                        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23", "-pix_fmt", "yuv420p",
-                        "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k",
-                        str(tmp_out),
-                    ]
-                    subprocess.run(cmd_reencode, check=True)
-                os.replace(str(tmp_out), str(out_p))
-            else:
-                # Mixed audio & silent segments: concat video first, then mux aligned segment audio
-                cmd_v = [
-                    "ffmpeg", "-v", "error", "-y",
-                    "-f", "concat", "-safe", "0", "-i", str(concat_file),
-                    "-c:v", "copy", "-an", str(tmp_out),
-                ]
-                res = subprocess.run(cmd_v, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                if res.returncode != 0:
-                    cmd_v_re = [
-                        "ffmpeg", "-v", "error", "-y",
-                        "-f", "concat", "-safe", "0", "-i", str(concat_file),
-                        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23", "-pix_fmt", "yuv420p", "-an",
-                        str(tmp_out),
-                    ]
-                    subprocess.run(cmd_v_re, check=True)
+                subprocess.run(cmd_reencode, check=True)
+
+            if ext_audio_path is not None and _mux_external_audio(tmp_out, ext_audio_path, out_p):
+                return str(out_p)
+            if ext_audio_path is None and preserve_audio and any_seg_audio:
                 if _mux_segment_audios_onto_video(tmp_out, resolved_paths, seg_has_audio, out_p):
                     return str(out_p)
-                os.replace(str(tmp_out), str(out_p))
+            os.replace(str(tmp_out), str(out_p))
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
             if tmp_out.exists():

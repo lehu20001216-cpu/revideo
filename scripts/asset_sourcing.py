@@ -23,6 +23,25 @@ from scripts.material_index import (
     probe_asset,
 )
 
+try:
+    from scripts.semantic_retrieval import (
+        HybridSemanticRetriever,
+        build_candidate_text,
+        build_requirement_text,
+        check_candidate_payload,
+        filter_candidates_by_payload,
+        get_default_retriever,
+    )
+except ImportError:
+    from semantic_retrieval import (  # type: ignore[no-redef]
+        HybridSemanticRetriever,
+        build_candidate_text,
+        build_requirement_text,
+        check_candidate_payload,
+        filter_candidates_by_payload,
+        get_default_retriever,
+    )
+
 
 _TOKEN_TO_QUERY = {
     "player_character": "person",
@@ -105,6 +124,7 @@ class AssetRequirement:
     role: str = "ambient"
     notes: str = ""
     gap_reason: str = ""
+    allowed_licenses: Optional[List[str]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -121,6 +141,7 @@ class SearchQuery:
     media_type: str = "video"
     tags: List[str] = field(default_factory=list)
     requirement: Optional[Dict[str, Any]] = None
+    allowed_licenses: Optional[List[str]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -313,13 +334,29 @@ def build_search_query(requirement: AssetRequirement) -> SearchQuery:
         media_type="video",
         tags=tags,
         requirement=requirement.to_dict(),
+        allowed_licenses=list(requirement.allowed_licenses) if requirement.allowed_licenses else None,
     )
 
 
-def score_sourced_candidate(requirement: AssetRequirement, candidate: SourcedAssetCandidate) -> float:
-    """根据时长、画面方向、分辨率与关键词/标签重合度对检索候选进行综合打分。"""
+def score_sourced_candidate(
+    requirement: AssetRequirement,
+    candidate: SourcedAssetCandidate,
+    retriever: Optional[HybridSemanticRetriever] = None,
+) -> float:
+    """根据时长、许可、画面方向、分辨率与混合语义向量/关键词重合度对检索候选进行综合打分。"""
     if candidate.duration_seconds + 1e-6 < requirement.duration_seconds:
         return 0.0
+
+    if requirement.allowed_licenses:
+        ok, _ = check_candidate_payload(
+            requirement,
+            candidate,
+            allowed_licenses=requirement.allowed_licenses,
+            strict_orientation=False,
+            strict_resolution=False,
+        )
+        if not ok:
+            return 0.0
 
     # 1. 时长充裕度（避免过短，也避免超长素材）
     dur_ratio = candidate.duration_seconds / max(requirement.duration_seconds, 0.1)
@@ -343,7 +380,7 @@ def score_sourced_candidate(requirement: AssetRequirement, candidate: SourcedAss
     else:
         orient_score = 0.15
 
-    # 3. 关键词 / 标签重合度
+    # 3. 关键词 / 标签重合度 + 混合语义向量相似度
     req_tokens = set()
     for field_val in (
         requirement.scene_type,
@@ -376,7 +413,11 @@ def score_sourced_candidate(requirement: AssetRequirement, candidate: SourcedAss
 
     if req_tokens:
         overlap = len(req_tokens & cand_tokens) / float(len(req_tokens))
-        tag_score = round(0.25 + 0.75 * overlap, 3)
+        kw_score = 0.25 + 0.75 * overlap
+        ret = retriever if retriever is not None else get_default_retriever()
+        sem_sim = ret.similarity(build_requirement_text(requirement), build_candidate_text(candidate))
+        sem_score = 0.25 + 0.75 * sem_sim
+        tag_score = round(max(kw_score, 0.45 * kw_score + 0.55 * sem_score), 3)
     else:
         tag_score = 0.80
 
@@ -594,9 +635,11 @@ class LocalCatalogProvider(AssetProvider):
         self,
         catalog_dir: Optional[str] = None,
         catalog_manifest: Optional[str] = None,
+        allowed_licenses: Optional[Sequence[str]] = None,
     ):
         self.catalog_dir = str(Path(catalog_dir).resolve()) if catalog_dir else None
         self.catalog_manifest = str(Path(catalog_manifest).resolve()) if catalog_manifest else None
+        self.allowed_licenses: Optional[List[str]] = list(allowed_licenses) if allowed_licenses else None
 
     def is_available(self) -> bool:
         if self.catalog_manifest and Path(self.catalog_manifest).is_file():
@@ -675,6 +718,7 @@ class LocalCatalogProvider(AssetProvider):
         if not self.is_available():
             return []
         req_dict = query.requirement or {}
+        eff_licenses = query.allowed_licenses or req_dict.get("allowed_licenses") or self.allowed_licenses
         req = AssetRequirement(
             shot_id=query.shot_id,
             duration_seconds=float(req_dict.get("duration_seconds", query.min_duration)),
@@ -689,12 +733,21 @@ class LocalCatalogProvider(AssetProvider):
             camera_motion=str(req_dict.get("camera_motion", "any")),
             framing=str(req_dict.get("framing", "any")),
             visual_tags=list(req_dict.get("visual_tags") or query.tags),
+            allowed_licenses=list(eff_licenses) if eff_licenses else None,
+        )
+        entries = filter_candidates_by_payload(
+            req,
+            self._load_entries(),
+            allowed_licenses=req.allowed_licenses,
+            strict_orientation=False,
+            strict_resolution=False,
         )
         scored: List[SourcedAssetCandidate] = []
-        for cand in self._load_entries():
-            if cand.duration_seconds + 1e-6 < req.duration_seconds:
+        for cand in entries:
+            sc = score_sourced_candidate(req, cand)
+            if sc <= 0.0:
                 continue
-            cand.score = score_sourced_candidate(req, cand)
+            cand.score = sc
             scored.append(cand)
         scored.sort(key=lambda c: (-c.score, c.provider_asset_id))
         return scored[:limit]
@@ -922,6 +975,8 @@ class AssetSourcer:
         image_providers: Optional[Sequence[Any]] = None,
         allow_image_fallback: bool = False,
         motion_backend: str = "auto",
+        allowed_licenses: Optional[Sequence[str]] = None,
+        retriever: Optional[HybridSemanticRetriever] = None,
     ):
         self.providers: List[AssetProvider] = list(providers) if providers is not None else build_default_providers(offline=offline)
         self.download_dir = Path(download_dir) if download_dir else Path("sourced_assets")
@@ -929,6 +984,8 @@ class AssetSourcer:
         self.auto_verify_sourced = bool(auto_verify_sourced)
         self.image_providers: List[Any] = list(image_providers) if image_providers is not None else []
         self.allow_image_fallback = bool(allow_image_fallback) or bool(self.image_providers)
+        self.allowed_licenses: Optional[List[str]] = list(allowed_licenses) if allowed_licenses else None
+        self.retriever: Optional[HybridSemanticRetriever] = retriever
         raw_backend = str(motion_backend or "auto").strip().lower()
         if raw_backend == "auto":
             self.motion_backend = "ffmpeg" if shutil.which("ffmpeg") else "python"
@@ -1103,6 +1160,8 @@ class AssetSourcer:
                 events=events,
                 gap_reason=str(gap.get("reason") or ""),
             )
+            if self.allowed_licenses and not req.allowed_licenses:
+                req.allowed_licenses = list(self.allowed_licenses)
             query = build_search_query(req)
 
             if not active_providers and image_orchestrator is None:
@@ -1136,7 +1195,7 @@ class AssetSourcer:
                     continue
 
                 for cand in cands:
-                    sc = score_sourced_candidate(req, cand)
+                    sc = score_sourced_candidate(req, cand, retriever=self.retriever)
                     if sc <= 0.0:
                         continue
                     cand.score = sc
@@ -1335,3 +1394,6 @@ class AssetSourcer:
             report["sourcing_plan_path"] = str(plan_path)
 
         return updated_index, report
+
+
+AssetSourcingOrchestrator = AssetSourcer

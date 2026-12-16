@@ -948,8 +948,10 @@ def analyze_video_reframe(
     cut_threshold: float = 0.45,
     use_face_boost: bool = True,
     ensure_even: bool = True,
+    start_sec: float = 0.0,
+    max_frames: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Analyze a video file and return a smoothed reframe trajectory plan."""
+    """Analyze a video file (or time slice) and return a smoothed reframe trajectory plan."""
     in_path = Path(input_path)
     if not in_path.is_file():
         raise FileNotFoundError(f"Input video not found: {in_path}")
@@ -967,6 +969,9 @@ def analyze_video_reframe(
         src_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
         src_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
 
+        if start_sec and float(start_sec) > 0.0:
+            cap.set(cv2.CAP_PROP_POS_MSEC, float(start_sec) * 1000.0)
+
         samples: List[Dict[str, Any]] = []
         prev_sampled: Optional[np.ndarray] = None
         frame_idx = 0
@@ -974,6 +979,8 @@ def analyze_video_reframe(
         last_frame_idx = -1
 
         while True:
+            if max_frames is not None and frame_idx >= int(max_frames):
+                break
             ok, frame = cap.read()
             if not ok or frame is None:
                 break

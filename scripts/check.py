@@ -320,8 +320,317 @@ def loudness(ref, out):
     return True
 
 
+def invariants(video_path, expected_frames=None, expected_fps=None, max_av_drift_ms=40.0):
+    """核验成片精确 CFR、帧数、音视频时长漂移与包 DTS 单调性（non_monotonic_dts == 0）。"""
+    if not os.path.isfile(video_path):
+        return {
+            'ok': False,
+            'error': f'视频文件不存在：{video_path}',
+            'is_cfr': False,
+            'frames': 0,
+            'fps': 0.0,
+            'r_frame_rate': None,
+            'avg_frame_rate': None,
+            'video_duration': None,
+            'audio_duration': None,
+            'av_drift_ms': None,
+            'non_monotonic_dts': 0,
+            'errors': ['file_not_found'],
+        }
+    try:
+        st_doc = json.loads(subprocess.check_output([
+            'ffprobe', '-v', 'error', '-count_frames',
+            '-show_streams', '-show_format', '-of', 'json', str(video_path),
+        ], stderr=subprocess.PIPE))
+    except (subprocess.CalledProcessError, OSError, ValueError) as exc:
+        return {
+            'ok': False,
+            'error': f'ffprobe 读取失败：{exc}',
+            'is_cfr': False,
+            'frames': 0,
+            'fps': 0.0,
+            'r_frame_rate': None,
+            'avg_frame_rate': None,
+            'video_duration': None,
+            'audio_duration': None,
+            'av_drift_ms': None,
+            'non_monotonic_dts': 0,
+            'errors': ['ffprobe_failed'],
+        }
+
+    streams = st_doc.get('streams') or []
+    v_st = next((s for s in streams if s.get('codec_type') == 'video'), None)
+    a_st = next((s for s in streams if s.get('codec_type') == 'audio'), None)
+    if v_st is None:
+        return {
+            'ok': False,
+            'error': '缺少视频流',
+            'is_cfr': False,
+            'frames': 0,
+            'fps': 0.0,
+            'r_frame_rate': None,
+            'avg_frame_rate': None,
+            'video_duration': None,
+            'audio_duration': None,
+            'av_drift_ms': None,
+            'non_monotonic_dts': 0,
+            'errors': ['no_video_stream'],
+        }
+
+    errors = []
+    nb_frames = int(v_st.get('nb_read_frames') or v_st.get('nb_frames') or 0)
+    r_str = str(v_st.get('r_frame_rate') or '0/1')
+    a_str = str(v_st.get('avg_frame_rate') or '0/1')
+    r_fr = Fraction(r_str)
+    a_fr = Fraction(a_str)
+    is_cfr = (r_fr == a_fr and r_fr > 0)
+    if not is_cfr:
+        errors.append(f'non_cfr:{r_str}!={a_str}')
+
+    if expected_frames is not None and nb_frames != int(expected_frames):
+        errors.append(f'frame_count:{nb_frames}!={int(expected_frames)}')
+
+    if expected_fps is not None:
+        if isinstance(expected_fps, str) and '/' in expected_fps:
+            fps_ok = (a_fr == Fraction(expected_fps))
+        else:
+            fps_ok = abs(float(a_fr) - float(expected_fps)) <= 1e-3
+        if not fps_ok:
+            errors.append(f'fps_mismatch:{float(a_fr):.4f}!={expected_fps}')
+
+    fmt_dur = (st_doc.get('format') or {}).get('duration')
+    v_dur = float(v_st['duration']) if v_st.get('duration') is not None else (
+        float(fmt_dur) if fmt_dur is not None else None
+    )
+    a_dur = float(a_st['duration']) if (a_st is not None and a_st.get('duration') is not None) else None
+
+    av_drift_ms = None
+    if v_dur is not None and a_dur is not None:
+        av_drift_ms = round(abs(a_dur - v_dur) * 1000.0, 3)
+        if av_drift_ms > float(max_av_drift_ms):
+            errors.append(f'av_drift:{av_drift_ms:.3f}ms>{float(max_av_drift_ms):.3f}ms')
+
+    pkt_raw = subprocess.check_output([
+        'ffprobe', '-v', 'error', '-select_streams', 'v:0',
+        '-show_entries', 'packet=dts', '-of', 'csv=p=0', str(video_path),
+    ], text=True, stderr=subprocess.PIPE)
+    dts_vals = []
+    for line in pkt_raw.splitlines():
+        tok = line.strip().split(',')[0].strip()
+        if tok and tok != 'N/A':
+            try:
+                dts_vals.append(int(tok))
+            except ValueError:
+                pass
+    non_monotonic_dts = sum(1 for i in range(1, len(dts_vals)) if dts_vals[i] <= dts_vals[i - 1])
+    if non_monotonic_dts > 0:
+        errors.append(f'non_monotonic_dts:{non_monotonic_dts}')
+
+    return {
+        'ok': len(errors) == 0,
+        'error': '; '.join(errors) if errors else None,
+        'is_cfr': is_cfr,
+        'frames': nb_frames,
+        'fps': round(float(a_fr), 6) if a_fr > 0 else 0.0,
+        'r_frame_rate': r_str,
+        'avg_frame_rate': a_str,
+        'video_duration': round(v_dur, 6) if v_dur is not None else None,
+        'audio_duration': round(a_dur, 6) if a_dur is not None else None,
+        'av_drift_ms': av_drift_ms,
+        'non_monotonic_dts': non_monotonic_dts,
+        'errors': errors,
+    }
+
+
+def invariants_cli(*args):
+    ap = argparse.ArgumentParser(description='核验视频的 CFR、帧数、A/V 漂移与 DTS 单调性')
+    ap.add_argument('video')
+    ap.add_argument('--expected-frames', type=int, default=None)
+    ap.add_argument('--expected-fps', default=None)
+    ap.add_argument('--max-av-drift-ms', type=float, default=40.0)
+    ap.add_argument('--json', action='store_true', dest='as_json')
+    o = ap.parse_args(args)
+    report = invariants(
+        o.video,
+        expected_frames=o.expected_frames,
+        expected_fps=o.expected_fps,
+        max_av_drift_ms=o.max_av_drift_ms,
+    )
+    if o.as_json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        status = 'PASS_INVARIANTS' if report['ok'] else 'FAIL_INVARIANTS'
+        print(f"{status} frames={report['frames']} fps={report['avg_frame_rate']} "
+              f"cfr={report['is_cfr']} av_drift_ms={report['av_drift_ms']} "
+              f"non_monotonic_dts={report['non_monotonic_dts']}")
+    return report['ok']
+
+
+def ciede2000(lab1, lab2):
+    """计算两组 CIE L*a*b* 颜色之间的精确 CIEDE2000 色差（Sharma, Wu & Dalal 2005）。"""
+    import math
+    L1, a1, b1 = float(lab1[0]), float(lab1[1]), float(lab1[2])
+    L2, a2, b2 = float(lab2[0]), float(lab2[1]), float(lab2[2])
+
+    C1 = math.hypot(a1, b1)
+    C2 = math.hypot(a2, b2)
+    C_bar = 0.5 * (C1 + C2)
+    C_bar7 = C_bar ** 7
+    G = 0.5 * (1.0 - math.sqrt(C_bar7 / (C_bar7 + 25.0 ** 7)))
+
+    a1_p = (1.0 + G) * a1
+    a2_p = (1.0 + G) * a2
+    C1_p = math.hypot(a1_p, b1)
+    C2_p = math.hypot(a2_p, b2)
+
+    def _hue_deg(b_val, a_p_val):
+        if abs(b_val) < 1e-12 and abs(a_p_val) < 1e-12:
+            return 0.0
+        deg = math.degrees(math.atan2(b_val, a_p_val))
+        return deg + 360.0 if deg < 0.0 else deg
+
+    h1_p = _hue_deg(b1, a1_p)
+    h2_p = _hue_deg(b2, a2_p)
+
+    dL_p = L2 - L1
+    dC_p = C2_p - C1_p
+
+    if C1_p * C2_p < 1e-12:
+        dh_p = 0.0
+    else:
+        diff_h = h2_p - h1_p
+        if abs(diff_h) <= 180.0:
+            dh_p = diff_h
+        elif diff_h > 180.0:
+            dh_p = diff_h - 360.0
+        else:
+            dh_p = diff_h + 360.0
+
+    dH_p = 2.0 * math.sqrt(max(0.0, C1_p * C2_p)) * math.sin(math.radians(dh_p * 0.5))
+
+    L_bar_p = 0.5 * (L1 + L2)
+    C_bar_p = 0.5 * (C1_p + C2_p)
+
+    if C1_p * C2_p < 1e-12:
+        h_bar_p = h1_p + h2_p
+    else:
+        if abs(h1_p - h2_p) <= 180.0:
+            h_bar_p = 0.5 * (h1_p + h2_p)
+        elif (h1_p + h2_p) < 360.0:
+            h_bar_p = 0.5 * (h1_p + h2_p + 360.0)
+        else:
+            h_bar_p = 0.5 * (h1_p + h2_p - 360.0)
+
+    T = (
+        1.0
+        - 0.17 * math.cos(math.radians(h_bar_p - 30.0))
+        + 0.24 * math.cos(math.radians(2.0 * h_bar_p))
+        + 0.32 * math.cos(math.radians(3.0 * h_bar_p + 6.0))
+        - 0.20 * math.cos(math.radians(4.0 * h_bar_p - 63.0))
+    )
+
+    d_theta = 30.0 * math.exp(-(((h_bar_p - 275.0) / 25.0) ** 2))
+    C_bar_p7 = C_bar_p ** 7
+    R_C = 2.0 * math.sqrt(C_bar_p7 / (C_bar_p7 + 25.0 ** 7))
+    L_term = (L_bar_p - 50.0) ** 2
+    S_L = 1.0 + (0.015 * L_term) / math.sqrt(20.0 + L_term)
+    S_C = 1.0 + 0.045 * C_bar_p
+    S_H = 1.0 + 0.015 * C_bar_p * T
+    R_T = -math.sin(math.radians(2.0 * d_theta)) * R_C
+
+    t_L = dL_p / S_L
+    t_C = dC_p / S_C
+    t_H = dH_p / S_H
+    return float(math.sqrt(max(0.0, t_L * t_L + t_C * t_C + t_H * t_H + R_T * t_C * t_H)))
+
+
+def color_delta(ref_path, remake_path, source_path=None, max_delta_e=15.0, sample_frames=16):
+    """计算参考与成片之间的精确 CIEDE2000 色差（可选相对源素材的收敛率）。"""
+    try:
+        from scripts.color_grade import extract_color_profile
+    except ImportError:
+        if HERE not in sys.path:
+            sys.path.insert(0, HERE)
+        from color_grade import extract_color_profile
+
+    try:
+        ref_prof = extract_color_profile(ref_path, sample_frames=sample_frames)
+        rem_prof = extract_color_profile(remake_path, sample_frames=sample_frames)
+    except Exception as exc:
+        return {
+            'ok': False,
+            'error': str(exc),
+            'delta_e': None,
+            'max_delta_e': float(max_delta_e),
+            'ref_lab': None,
+            'remake_lab': None,
+            'source_delta_e': None,
+            'convergence_ratio': None,
+        }
+
+    ref_lab = (ref_prof.l_mean, ref_prof.a_mean, ref_prof.b_mean)
+    rem_lab = (rem_prof.l_mean, rem_prof.a_mean, rem_prof.b_mean)
+    de = round(ciede2000(ref_lab, rem_lab), 4)
+
+    src_de = None
+    conv_ratio = None
+    if source_path is not None:
+        try:
+            src_prof = extract_color_profile(source_path, sample_frames=sample_frames)
+            src_lab = (src_prof.l_mean, src_prof.a_mean, src_prof.b_mean)
+            src_de = round(ciede2000(ref_lab, src_lab), 4)
+            conv_ratio = round((src_de - de) / src_de, 4) if src_de > 1e-6 else 0.0
+        except Exception as exc:
+            return {
+                'ok': False,
+                'error': f'源素材色彩分析失败：{exc}',
+                'delta_e': de,
+                'max_delta_e': float(max_delta_e),
+                'ref_lab': [round(x, 3) for x in ref_lab],
+                'remake_lab': [round(x, 3) for x in rem_lab],
+                'source_delta_e': None,
+                'convergence_ratio': None,
+            }
+
+    return {
+        'ok': de <= float(max_delta_e),
+        'error': None,
+        'delta_e': de,
+        'max_delta_e': float(max_delta_e),
+        'ref_lab': [round(x, 3) for x in ref_lab],
+        'remake_lab': [round(x, 3) for x in rem_lab],
+        'source_delta_e': src_de,
+        'convergence_ratio': conv_ratio,
+    }
+
+
+def color_delta_cli(*args):
+    ap = argparse.ArgumentParser(description='计算参考与成片的 CIEDE2000 色差与调色收敛率')
+    ap.add_argument('ref')
+    ap.add_argument('remake')
+    ap.add_argument('--source', default=None)
+    ap.add_argument('--max-delta-e', type=float, default=15.0)
+    ap.add_argument('--sample-frames', type=int, default=16)
+    ap.add_argument('--json', action='store_true', dest='as_json')
+    o = ap.parse_args(args)
+    report = color_delta(
+        o.ref,
+        o.remake,
+        source_path=o.source,
+        max_delta_e=o.max_delta_e,
+        sample_frames=o.sample_frames,
+    )
+    if o.as_json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        status = 'PASS_COLOR_DELTA' if report['ok'] else 'FAIL_COLOR_DELTA'
+        extra = f" source_delta_e={report['source_delta_e']} convergence={report['convergence_ratio']}" if report['source_delta_e'] is not None else ''
+        print(f"{status} delta_e={report['delta_e']} (max <= {report['max_delta_e']}){extra}")
+    return report['ok']
+
+
 def summary(ref, new, events_path=None, min_ssim=0.9, require_ssim=False):
-    """汇总参考复刻的关键可机读指标：帧数/帧率对齐、SSIM、响度与事件镜头覆盖。"""
+    """汇总参考复刻的关键可机读指标：帧数/帧率对齐、SSIM、响度、事件镜头覆盖、不变量与 CIEDE2000 色差。"""
     ssim_res = ssim_metrics(ref, new, min_ssim=min_ssim)
     loud_res = loudness_metrics(ref, new)
     shot_info = None
@@ -342,12 +651,28 @@ def summary(ref, new, events_path=None, min_ssim=0.9, require_ssim=False):
     timing_ok = bool(ssim_res['cfr_match'] and ssim_res['frames_ref'] == ssim_res['frames_new'])
     events_ok = True if shot_info is None else bool(shot_info.get('frames_match_events'))
     ok = timing_ok and loud_res['ok'] and events_ok and (ssim_res['ok'] if require_ssim else True)
+
+    inv_res = None
+    try:
+        inv_res = invariants(new)
+    except Exception:
+        inv_res = None
+
+    ciede_res = None
+    try:
+        if os.path.isfile(ref) and os.path.isfile(new):
+            ciede_res = color_delta(ref, new)
+    except Exception:
+        ciede_res = None
+
     return {
         'ok': ok,
         'timing_ok': timing_ok,
         'ssim': ssim_res,
         'loudness': loud_res,
         'events': shot_info,
+        'invariants': inv_res,
+        'ciede2000': ciede_res,
     }
 
 
@@ -377,6 +702,10 @@ if __name__ == '__main__':
         sys.exit(0 if check(*a) else 1)
     if cmd == 'summary':
         sys.exit(0 if summary_cli(*a) else 1)
+    if cmd == 'invariants':
+        sys.exit(0 if invariants_cli(*a) else 1)
+    if cmd == 'color_delta':
+        sys.exit(0 if color_delta_cli(*a) else 1)
     if cmd in ('compare', 'energy'):  # 逐帧画像对比、逐镜能量曲线，见 effects.py
         sys.exit(subprocess.call([sys.executable, os.path.join(HERE, 'effects.py'), cmd, *a]))
     if cmd == 'strips':
