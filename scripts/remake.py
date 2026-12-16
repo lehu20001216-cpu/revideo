@@ -331,12 +331,278 @@ def validate_timeline(ev):
             raise ValueError("CONTRACT_AUDIT_STATUS_MISMATCH")
 
 
+def _probe_source_dimensions(src, is_img):
+    """获取源素材的 (width, height)；失败返回 (0, 0)。"""
+    if is_img:
+        try:
+            import cv2
+            img = cv2.imread(str(src), cv2.IMREAD_UNCHANGED)
+            if img is not None and img.size > 0:
+                h, w = img.shape[:2]
+                return int(w), int(h)
+        except Exception:
+            pass
+    try:
+        info = probe(src)
+        v = next((s for s in info.get('streams', []) if s.get('codec_type') == 'video'), None)
+        if v and v.get('width') and v.get('height'):
+            return int(v['width']), int(v['height'])
+    except Exception:
+        pass
+    return 0, 0
+
+
+def _resolve_optional_flag_config(cli_enabled, plan_cfg, extra_cli=None):
+    """合并 CLI 显式参数与计划 JSON 中的可选管线配置，默认关闭返回 None。"""
+    cfg = None
+    if isinstance(plan_cfg, dict):
+        if plan_cfg.get('enabled', True):
+            cfg = dict(plan_cfg)
+    elif isinstance(plan_cfg, str) and plan_cfg.strip():
+        cfg = {'enabled': True, 'value': plan_cfg.strip()}
+    elif plan_cfg is True:
+        cfg = {'enabled': True}
+
+    if cli_enabled or extra_cli:
+        cfg = dict(cfg) if cfg else {'enabled': True}
+        cfg['enabled'] = True
+        if isinstance(extra_cli, dict):
+            for k, v in extra_cli.items():
+                if v is not None:
+                    cfg[k] = v
+    return cfg
+
+
+def _maybe_smart_reframe_shot(src, shot, W, H, fr, fps, want_n, is_img, tmp, reframe_cfg):
+    """当启用 smart_reframe 且源素材宽高比与目标不同时，调用 smart_reframe 预先重构图。
+    返回 (effective_src, effective_material_in, did_reframe)。
+    """
+    shot_rf = shot.get('reframe')
+    if shot_rf is False or (isinstance(shot_rf, dict) and shot_rf.get('enabled') is False):
+        return src, shot.get('material_in', 0), False
+    if isinstance(shot_rf, dict):
+        effective_cfg = shot_rf
+    elif shot_rf is True:
+        effective_cfg = dict(reframe_cfg) if isinstance(reframe_cfg, dict) else {'enabled': True}
+        effective_cfg['enabled'] = True
+    else:
+        effective_cfg = reframe_cfg
+    if not effective_cfg:
+        return src, shot.get('material_in', 0), False
+
+    src_w, src_h = _probe_source_dimensions(src, is_img)
+    if src_w <= 0 or src_h <= 0:
+        return src, shot.get('material_in', 0), False
+
+    src_ratio = float(src_w) / float(src_h)
+    dst_ratio = float(W) / float(H)
+    if abs(src_ratio - dst_ratio) / max(dst_ratio, 1e-6) <= 0.05:
+        return src, shot.get('material_in', 0), False
+
+    try:
+        from scripts.smart_reframe import reframe_image, reframe_video
+    except ImportError:
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+        from scripts.smart_reframe import reframe_image, reframe_video
+
+    sample_stride = int(effective_cfg.get('sample_stride', 2)) if isinstance(effective_cfg, dict) else 2
+    use_face_boost = bool(effective_cfg.get('use_face_boost', True)) if isinstance(effective_cfg, dict) else True
+
+    if is_img:
+        out_img = os.path.join(tmp, f"reframed_{shot['id']:03d}.png")
+        reframe_image(
+            src,
+            output_path=out_img,
+            aspect=(W, H),
+            target_size=(W, H),
+            use_face_boost=use_face_boost,
+        )
+        return out_img, 0, True
+
+    mat_in = float(shot.get('material_in', 0) or 0.0)
+    spd = float(shot.get('speed') or 1.0)
+    slice_dur = (want_n / float(fps)) * max(spd, 1.0) + 0.5
+    trimmed_in = os.path.join(tmp, f"reframe_in_{shot['id']:03d}.mkv")
+    subprocess.run([
+        'ffmpeg', '-v', 'error', '-y',
+        '-ss', f'{mat_in:.6f}', '-t', f'{slice_dur:.6f}',
+        '-i', src, '-an', '-c:v', 'ffv1', '-pix_fmt', 'yuv420p', trimmed_in,
+    ], check=True)
+
+    reframed_vid = os.path.join(tmp, f"reframed_{shot['id']:03d}.mp4")
+    backend = str(effective_cfg.get('backend', 'ffmpeg')).strip().lower() if isinstance(effective_cfg, dict) else 'ffmpeg'
+    try:
+        reframe_video(
+            trimmed_in,
+            reframed_vid,
+            aspect=(W, H),
+            target_size=(W, H),
+            backend=backend,
+            sample_stride=max(1, sample_stride),
+            use_face_boost=use_face_boost,
+        )
+    except Exception:
+        if backend == 'opencv':
+            raise
+        reframe_video(
+            trimmed_in,
+            reframed_vid,
+            aspect=(W, H),
+            target_size=(W, H),
+            backend='opencv',
+            sample_stride=max(1, sample_stride),
+            use_face_boost=use_face_boost,
+        )
+    return reframed_vid, 0, True
+
+
+def _apply_color_grade_stage(in_video, out_video, color_cfg, ev, resolve_fn, fr, tmp):
+    """后处理自动调色阶段：支持参考视频/图片、ColorProfile JSON 或 .cube 3D LUT，保留原音轨与帧率。"""
+    try:
+        from scripts.color_grade import (
+            ColorProfile,
+            build_ffmpeg_grade_filter,
+            extract_color_profile,
+            generate_cube_lut,
+        )
+    except ImportError:
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+        from scripts.color_grade import (
+            ColorProfile,
+            build_ffmpeg_grade_filter,
+            extract_color_profile,
+            generate_cube_lut,
+        )
+
+    strength = float(color_cfg.get('strength', 0.8))
+    if not math.isfinite(strength) or not (0.0 <= strength <= 1.0):
+        raise ValueError(f'color_grade strength 必须在 [0.0, 1.0] 内：{strength!r}')
+    preserve_luma = bool(color_cfg.get('preserve_luma', False))
+    use_lut = bool(color_cfg.get('use_lut', True))
+    lut_size = int(color_cfg.get('lut_size', 17))
+    sample_frames = int(color_cfg.get('sample_frames', 12))
+
+    raw_lut = color_cfg.get('lut')
+    raw_ref = color_cfg.get('reference') or color_cfg.get('value')
+    ref_from_cli = bool(color_cfg.get('_reference_from_cli', False))
+    lut_from_cli = bool(color_cfg.get('_lut_from_cli', False))
+    if color_cfg.get('_from_cli') and not ref_from_cli and not lut_from_cli:
+        if raw_ref:
+            ref_from_cli = True
+        elif raw_lut:
+            lut_from_cli = True
+
+    def _res(p, is_cli_path):
+        return str(Path(p).resolve()) if is_cli_path else resolve_fn(p)
+
+    lut_file = None
+    vf = None
+    if raw_lut and not (ref_from_cli and raw_ref):
+        lut_path = Path(_res(raw_lut, lut_from_cli))
+        if not lut_path.is_file():
+            raise FileNotFoundError(f'调色 LUT 文件不存在：{lut_path}')
+        dummy = ColorProfile(50.0, 10.0, 0.0, 5.0, 0.0, 5.0, {'r': {'p5': 0, 'p50': 128, 'p95': 255}, 'g': {'p5': 0, 'p50': 128, 'p95': 255}, 'b': {'p5': 0, 'p50': 128, 'p95': 255}}, 0.5, 0.2, 0.2, 0.0, 0.0)
+        vf = build_ffmpeg_grade_filter(dummy, dummy, lut_path=lut_path, strength=strength)
+    else:
+        if not raw_ref:
+            raw_ref = ev.get('ref')
+            ref_from_cli = False
+        if not raw_ref:
+            raise ValueError('启用了 color_grade 但未提供 --reference-color、color_grade.reference、color_grade.lut 或 events.ref')
+        ref_path = Path(_res(raw_ref, ref_from_cli))
+        if not ref_path.is_file():
+            raise FileNotFoundError(f'调色参考文件不存在：{ref_path}')
+        if ref_path.suffix.lower() == '.cube':
+            dummy = ColorProfile(50.0, 10.0, 0.0, 5.0, 0.0, 5.0, {'r': {'p5': 0, 'p50': 128, 'p95': 255}, 'g': {'p5': 0, 'p50': 128, 'p95': 255}, 'b': {'p5': 0, 'p50': 128, 'p95': 255}}, 0.5, 0.2, 0.2, 0.0, 0.0)
+            vf = build_ffmpeg_grade_filter(dummy, dummy, lut_path=ref_path, strength=strength)
+        else:
+            if ref_path.suffix.lower() == '.json':
+                ref_profile = ColorProfile.from_json(ref_path.read_text(encoding='utf-8'))
+            else:
+                ref_profile = extract_color_profile(ref_path, sample_frames=sample_frames)
+            src_profile = extract_color_profile(in_video, sample_frames=sample_frames)
+            if use_lut:
+                lut_file = Path(tmp) / 'auto_grade.cube'
+                generate_cube_lut(
+                    src_profile=src_profile,
+                    ref_profile=ref_profile,
+                    output_path=lut_file,
+                    size=lut_size,
+                    strength=strength,
+                    preserve_luma=preserve_luma,
+                )
+            vf = build_ffmpeg_grade_filter(
+                src_profile=src_profile,
+                ref_profile=ref_profile,
+                lut_path=lut_file,
+                strength=strength,
+            )
+
+    subprocess.run([
+        'ffmpeg', '-v', 'error', '-y',
+        '-i', str(in_video),
+        '-vf', vf,
+        '-map', '0:v:0', '-map', '0:a?',
+        '-c:v', 'libx264', '-crf', '14', '-pix_fmt', 'yuv420p', '-r', fr,
+        '-c:a', 'copy',
+        str(out_video),
+    ], check=True)
+
+
+def _apply_overlays_stage(in_video, out_video, overlay_cfg, resolve_fn, W, H, fr, fps, tmp):
+    """后处理字幕/花字叠加阶段：加载 SRT/ASS/JSON 轨道并合成到成片，严格保留音轨与精确 CFR。"""
+    try:
+        from scripts.overlay_replicator import composite_overlays_on_video, infer_aspect_preset, load_track
+    except ImportError:
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+        from scripts.overlay_replicator import composite_overlays_on_video, infer_aspect_preset, load_track
+
+    raw_track = overlay_cfg.get('track') or overlay_cfg.get('path') or overlay_cfg.get('value')
+    if not raw_track:
+        raise ValueError('启用了 overlays 但未指定轨道路径（--overlays / overlays.track）')
+    from_cli = bool(overlay_cfg.get('_from_cli', False))
+    track_path = Path(raw_track).resolve() if from_cli else Path(resolve_fn(raw_track))
+    if not track_path.is_file():
+        raise FileNotFoundError(f'字幕/花字轨道文件不存在：{track_path}')
+
+    track = load_track(track_path)
+    ar = overlay_cfg.get('aspect_ratio') or infer_aspect_preset(W, H)
+    raw_overlaid = os.path.join(tmp, 'overlaid_raw.mp4')
+    composite_overlays_on_video(
+        in_video,
+        raw_overlaid,
+        track,
+        aspect_ratio=ar,
+        fps=fps,
+    )
+    # 重新封装为精确 CFR 的 libx264 并从原渲染成片无损拷贝音轨
+    subprocess.run([
+        'ffmpeg', '-v', 'error', '-y',
+        '-i', raw_overlaid,
+        '-i', str(in_video),
+        '-map', '0:v:0', '-map', '1:a?',
+        '-c:v', 'libx264', '-crf', '14', '-pix_fmt', 'yuv420p', '-r', fr,
+        '-c:a', 'copy',
+        str(out_video),
+    ], check=True)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('events'); ap.add_argument('out')
     ap.add_argument('--music'); ap.add_argument('--offset', type=float)
     ap.add_argument('--keep-temp', action='store_true', help='保留 ffv1 中间文件（排查用）')
     ap.add_argument('--transition', help='全局默认转场，如 fade:6 或 wipeleft:4（shots[i].transition 可单独覆盖）')
+    ap.add_argument('--smart-reframe', action='store_true', help='当素材宽高比与输出尺寸不同时启用 smart_reframe 智能重构图')
+    ap.add_argument('--color-grade', action='store_true', help='启用自动调色匹配（默认参考 events.ref 或 --reference-color）')
+    ap.add_argument('--reference-color', help='调色参考视频/图片、ColorProfile JSON 或 .cube 3D LUT 路径')
+    ap.add_argument('--color-grade-strength', type=float, default=None, help='调色强度 [0.0, 1.0]（默认 0.8）')
+    ap.add_argument('--overlays', '--overlay-track', dest='overlays', help='字幕/花字覆盖轨路径（.srt / .ass / .json）')
+    ap.add_argument('--review-report', help='渲染完成后生成并排视觉审片 HTML 报告路径')
+    ap.add_argument('--contact-sheet', help='渲染完成后生成并排视觉审片 PNG 联系表路径')
     o = ap.parse_args()
     with open(o.events, encoding='utf-8') as f:
         ev = json.load(f)
@@ -348,6 +614,29 @@ def main():
     for shot in ev['shots']:
         if shot.get('material'):
             shot['material'] = resolve(shot['material'])
+
+    reframe_cfg = _resolve_optional_flag_config(o.smart_reframe, ev.get('reframe'))
+    color_extra = None
+    if o.reference_color or o.color_grade or o.color_grade_strength is not None:
+        color_extra = {}
+        if o.reference_color:
+            color_extra['reference'] = o.reference_color
+            color_extra['_reference_from_cli'] = True
+        if o.color_grade_strength is not None:
+            color_extra['strength'] = o.color_grade_strength
+    color_grade_cfg = _resolve_optional_flag_config(
+        bool(o.color_grade or o.reference_color),
+        ev.get('color_grade'),
+        extra_cli=color_extra,
+    )
+    if color_grade_cfg and o.reference_color:
+        color_grade_cfg.pop('lut', None)
+    overlay_extra = {'track': o.overlays, '_from_cli': True} if o.overlays else None
+    overlays_cfg = _resolve_optional_flag_config(
+        bool(o.overlays),
+        ev.get('overlays'),
+        extra_cli=overlay_extra,
+    )
 
     audio_cfg = ev.get('audio') or {}
     is_no_audio = (audio_cfg.get('mode') == 'none')
@@ -402,7 +691,10 @@ def main():
         p = os.path.join(tmp, f"{s['id']:03d}.mkv")
         src = s['material']
         is_img = os.path.splitext(src)[1].lower() in ('.jpg', '.jpeg', '.png', '.webp')
-        inp = ['-loop', '1', '-framerate', fr, '-i', src] if is_img else ['-ss', str(s.get('material_in', 0)), '-i', src]
+        eff_src, eff_mat_in, _did_reframe = _maybe_smart_reframe_shot(
+            src, s, W, H, fr, fps, want_n, is_img, tmp, reframe_cfg
+        )
+        inp = ['-loop', '1', '-framerate', fr, '-i', eff_src] if is_img else ['-ss', str(eff_mat_in), '-i', eff_src]
         vf = build_shot_vf(s, W, H, fr, n_frames=n, d_next=d_next, is_img=is_img)
 
         vf_cfg = s.get('viewfinder')
@@ -473,17 +765,59 @@ def main():
         aud_args = []
         map_args = ['-map', '0:v:0', '-an']
 
+    out_path = Path(o.out).resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    stage_video = os.path.join(tmp, 'concat_out.mp4')
+
     subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'concat', '-safe', '0', '-i', lst, *aud_args,
-                    *map_args, '-c:v', 'libx264', '-crf', '14', '-pix_fmt', 'yuv420p', '-r', fr, o.out], check=True)
-    measured = probe(o.out, count=True)
-    video = next(s for s in measured['streams'] if s['codec_type'] == 'video')
-    audio_out = next((s for s in measured['streams'] if s['codec_type'] == 'audio'), None)
-    got = int(video['nb_read_frames'])
-    if got != ev['frames'] or Fraction(video['avg_frame_rate']) != Fraction(fr) or abs(float(video['duration']) - dur) > 1 / fps:
-        raise ValueError(f'渲染后验收失败：声明 {ev["frames"]} 帧，实际 {got} 帧')
-    if music:
-        if audio_out is None or abs(float(audio_out.get('duration', 'nan')) - dur) > 1 / fps or not math.isfinite(float(audio_out.get('duration', 'nan'))):
-            raise ValueError('渲染后验收失败：音视频时长须在 1 帧内一致')
+                    *map_args, '-c:v', 'libx264', '-crf', '14', '-pix_fmt', 'yuv420p', '-r', fr, stage_video], check=True)
+
+    if color_grade_cfg:
+        graded_video = os.path.join(tmp, 'graded_out.mp4')
+        _apply_color_grade_stage(stage_video, graded_video, color_grade_cfg, ev, resolve, fr, tmp)
+        stage_video = graded_video
+
+    if overlays_cfg:
+        overlaid_video = os.path.join(tmp, 'overlaid_out.mp4')
+        _apply_overlays_stage(stage_video, overlaid_video, overlays_cfg, resolve, W, H, fr, fps, tmp)
+        stage_video = overlaid_video
+
+    # 同目录临时文件原子替换，避免半成品污染目标路径
+    tmp_final_fd, tmp_final_name = tempfile.mkstemp(
+        dir=str(out_path.parent),
+        prefix=f'.{out_path.name}.',
+        suffix='.tmp.mp4',
+    )
+    os.close(tmp_final_fd)
+    try:
+        shutil.copy2(stage_video, tmp_final_name)
+        measured = probe(tmp_final_name, count=True)
+        video = next(s for s in measured['streams'] if s['codec_type'] == 'video')
+        audio_out = next((s for s in measured['streams'] if s['codec_type'] == 'audio'), None)
+        got = int(video['nb_read_frames'])
+        if got != ev['frames'] or Fraction(video['avg_frame_rate']) != Fraction(fr) or abs(float(video['duration']) - dur) > 1 / fps:
+            raise ValueError(f'渲染后验收失败：声明 {ev["frames"]} 帧，实际 {got} 帧')
+        if music:
+            if audio_out is None or abs(float(audio_out.get('duration', 'nan')) - dur) > 1 / fps or not math.isfinite(float(audio_out.get('duration', 'nan'))):
+                raise ValueError('渲染后验收失败：音视频时长须在 1 帧内一致')
+        os.replace(tmp_final_name, str(out_path))
+    except Exception:
+        if os.path.exists(tmp_final_name):
+            os.unlink(tmp_final_name)
+        raise
+
+    if o.review_report or o.contact_sheet:
+        try:
+            from scripts.visual_review import generate_contact_sheet, generate_html_review_report
+        except ImportError:
+            import sys
+            sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+            from scripts.visual_review import generate_contact_sheet, generate_html_review_report
+        if o.review_report:
+            generate_html_review_report(ev, o.review_report, remake_video=str(out_path), plan_path_for_cli=o.events)
+        if o.contact_sheet:
+            generate_contact_sheet(ev, o.contact_sheet, remake_video=str(out_path))
+
     print(o.out, len(shots), '镜', got, '帧，核对通过')
 
 

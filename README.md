@@ -11,7 +11,15 @@ Reference-video remake toolkit: analyze a reference cut, build an event table, m
 
 Providers & offline fallback:
 - Built-in adapters: `pexels` (`PEXELS_API_KEY`), `pixabay` (`PIXABAY_API_KEY`), and `local_catalog` (`--catalog-dir` or `--catalog-manifest`).
+- Extra providers & image-to-Ken-Burns fallback (`scripts/extra_asset_providers.py` + `scripts/image_motion.py`): `--extra-providers` (`wikimedia`, `unsplash`, `openverse`, `local_image_catalog`), `--image-catalog-dir <dir>`, and `--image-fallback` to synthesize Ken Burns clips when video providers find no match.
 - When `--offline` is set or no API keys/providers are available, `smart_workflow.py` degrades gracefully without crashing and writes an actionable `sourcing_plan.json` (and `capture_task_sheet.md` in contract mode).
+
+Optional Pipeline Stages (`scripts/smart_workflow.py` & `scripts/remake.py`, all off by default):
+- **Auto Visual Tagging** (`--auto-tag`): enriches newly indexed/sourced assets with `visual_tags`, `framing`, `motion_level`, and `color_mood` via `scripts/visual_tagger.py`.
+- **Smart Reframe** (`--smart-reframe` or plan `reframe` config): saliency-aware cross-aspect-ratio reframing via `scripts/smart_reframe.py` when source and target aspect ratios differ.
+- **Auto Color Grading** (`--color-grade`, `--reference-color <video|profile.json|lut.cube>`, `--color-grade-strength`, or plan `color_grade` config): matches output color to a reference or `.cube` LUT via `scripts/color_grade.py`.
+- **Overlay / Subtitle Replication** (`--overlays` / `--overlay-track <file.srt|ass|json>`, or plan `overlays` config): composites timed subtitles/title cards onto the rendered video via `scripts/overlay_replicator.py` while preserving audio.
+- **Visual Review & Single-Shot Swap** (`--review-report <review.html>`, `--contact-sheet <sheet.png>`): generates side-by-side HTML/PNG review artifacts via `scripts/visual_review.py`; plans swapped via `visual_review.py` reset to `proposed` and remain blocked by `remake.py` until explicitly re-approved.
 
 Example:
 ```bash
