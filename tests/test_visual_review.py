@@ -15,12 +15,15 @@ from typing import Tuple
 import cv2
 import numpy as np
 
+from scripts.remake import validate_timeline
+from scripts.smart_schema import fingerprint_render_plan
 from scripts.visual_review import (
     encode_frame_base64,
     extract_keyframe,
     generate_contact_sheet,
     generate_html_review_report,
     load_plan,
+    reapprove_swapped_plan,
     reassemble_segments,
     render_single_shot_segment,
     save_plan,
@@ -79,6 +82,46 @@ def _read_video_info(path: Path) -> Tuple[int, int, int]:
     finally:
         cap.release()
     return count, w, h
+
+
+def _make_video_with_sine_audio(
+    path: Path,
+    hex_color: str = "0x208040",
+    freq_hz: int = 440,
+    width: int = 160,
+    height: int = 90,
+    fps: float = 10.0,
+    duration_s: float = 1.5,
+) -> str:
+    """Create a synthetic MP4 video with a sine-wave audio track using ffmpeg."""
+    subprocess.run(
+        [
+            "ffmpeg", "-v", "error", "-y",
+            "-f", "lavfi", "-i", f"color=c={hex_color}:s={width}x{height}:d={duration_s:.3f}:r={fps}",
+            "-f", "lavfi", "-i", f"sine=frequency={freq_hz}:duration={duration_s:.3f}:sample_rate=44100",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k",
+            "-shortest",
+            str(path),
+        ],
+        check=True,
+    )
+    return str(path)
+
+
+def _ffprobe_has_audio(path: Path) -> bool:
+    """Return True if ffprobe reports an audio stream in `path`."""
+    out = subprocess.check_output(
+        [
+            "ffprobe", "-v", "error",
+            "-select_streams", "a",
+            "-show_entries", "stream=codec_type",
+            "-of", "csv=p=0",
+            str(path),
+        ],
+        text=True,
+    )
+    return "audio" in out
 
 
 class TestVisualReview(unittest.TestCase):
@@ -461,6 +504,306 @@ class TestVisualReview(unittest.TestCase):
         self.assertEqual(_read_video_info(out_video), (30, 160, 90))
         updated_plan = load_plan(plan_path)
         self.assertEqual(updated_plan["shots"][2]["selected_asset"], self.asset_green)
+
+    def test_swap_shot_asset_validates_new_asset_path_exists(self):
+        work_dir = self.tmp_root / "validate_asset_test"
+        work_dir.mkdir(parents=True, exist_ok=True)
+        plan_path = self._make_sample_plan(work_dir)
+        before = load_plan(plan_path)
+        missing_path = work_dir / "nonexistent_clip.mp4"
+
+        # Missing file raises FileNotFoundError by default and does not mutate plan
+        with self.assertRaises(FileNotFoundError):
+            swap_shot_asset(plan_path, "S02", missing_path)
+        self.assertEqual(load_plan(plan_path), before)
+
+        # Empty/whitespace path or directory raises ValueError
+        with self.assertRaises(ValueError):
+            swap_shot_asset(plan_path, "S02", "   ")
+        with self.assertRaises(ValueError):
+            swap_shot_asset(plan_path, "S02", work_dir)
+
+        # Explicit allow_missing=True succeeds
+        out_missing_plan = work_dir / "plan_allow_missing.json"
+        updated = swap_shot_asset(
+            plan_path,
+            "S02",
+            missing_path,
+            output_plan_path=out_missing_plan,
+            allow_missing=True,
+        )
+        self.assertEqual(updated["shots"][1]["selected_asset"], str(missing_path))
+
+        # CLI strict by default, allowed with --allow-missing
+        repo_root = Path(__file__).resolve().parent.parent
+        res_fail = subprocess.run(
+            [
+                sys.executable, "-X", "utf8",
+                str(repo_root / "scripts" / "visual_review.py"),
+                "swap", str(plan_path),
+                "--shot-id", "S02",
+                "--asset", str(missing_path),
+            ],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(res_fail.returncode, 0)
+
+        cli_out_plan = work_dir / "cli_allow_missing.json"
+        res_ok = subprocess.run(
+            [
+                sys.executable, "-X", "utf8",
+                str(repo_root / "scripts" / "visual_review.py"),
+                "swap", str(plan_path),
+                "--shot-id", "S02",
+                "--asset", str(missing_path),
+                "--out-plan", str(cli_out_plan),
+                "--allow-missing",
+            ],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(json.loads(res_ok.stdout)["status"], "ok")
+        self.assertEqual(load_plan(cli_out_plan)["shots"][1]["selected_asset"], str(missing_path))
+
+    def test_swap_shot_asset_resets_smart_workflow_and_contract_audit_and_reapprove(self):
+        work_dir = self.tmp_root / "smart_workflow_gate_test"
+        work_dir.mkdir(parents=True, exist_ok=True)
+
+        # 1. Approved smart_workflow plan without contracts
+        base_plan = {
+            "fps": 10.0,
+            "fps_str": "10/1",
+            "frames": 20,
+            "shots": [
+                {
+                    "id": 1,
+                    "start": 0,
+                    "end": 10,
+                    "material": self.asset_blue,
+                    "material_in": 0.0,
+                    "selection": {"candidate_id": "c1", "score": 0.9, "confirmed": True},
+                },
+                {
+                    "id": 2,
+                    "start": 10,
+                    "end": 20,
+                    "material": self.asset_red,
+                    "material_in": 0.0,
+                    "selection": {"candidate_id": "c2", "score": 0.7, "confirmed": True},
+                },
+            ],
+        }
+        base_fp = fingerprint_render_plan(base_plan)
+        base_plan["smart_workflow"] = {
+            "schema_version": 1,
+            "status": "approved",
+            "source_events_sha256": base_fp,
+            "approval_sha256": base_fp,
+        }
+        # Baseline passes remake.validate_timeline
+        validate_timeline(base_plan)
+
+        sw_plan_path = work_dir / "approved_smart_plan.json"
+        save_plan(base_plan, sw_plan_path)
+
+        swapped = swap_shot_asset(
+            plan_path=sw_plan_path,
+            shot_id=2,
+            new_asset_path=self.asset_green,
+            asset_time_s=0.2,
+        )
+        self.assertEqual(swapped["shots"][1]["material"], self.asset_green)
+        self.assertAlmostEqual(swapped["shots"][1]["material_in"], 0.2)
+        self.assertFalse(swapped["shots"][1]["selection"]["confirmed"])
+        self.assertEqual(swapped["smart_workflow"]["status"], "proposed")
+        self.assertIsNone(swapped["smart_workflow"]["approval_sha256"])
+
+        # remake.validate_timeline rejects unapproved swapped plan with SMART_WORKFLOW_NOT_APPROVED (not STALE)
+        with self.assertRaises(ValueError) as ctx:
+            validate_timeline(swapped)
+        self.assertIn("SMART_WORKFLOW_NOT_APPROVED", str(ctx.exception))
+
+        # Re-approval requires explicit confirmed=True
+        with self.assertRaises(ValueError):
+            reapprove_swapped_plan(sw_plan_path, confirmed=False)
+
+        reapproved = reapprove_swapped_plan(sw_plan_path, confirmed=True)
+        self.assertEqual(reapproved["smart_workflow"]["status"], "approved")
+        self.assertEqual(
+            reapproved["smart_workflow"]["approval_sha256"],
+            fingerprint_render_plan(reapproved),
+        )
+        self.assertTrue(reapproved["shots"][1]["selection"]["confirmed"])
+        validate_timeline(reapproved)
+
+        # 2. Contract-governed smart_workflow plan with contract_audit
+        contract_plan = {
+            "fps": 10.0,
+            "fps_str": "10/1",
+            "frames": 20,
+            "shots": [
+                {
+                    "id": 1,
+                    "start": 0,
+                    "end": 10,
+                    "material": self.asset_blue,
+                    "material_in": 0.0,
+                    "selection": {"candidate_id": "c1", "score": 0.9, "confirmed": True},
+                },
+                {
+                    "id": 2,
+                    "start": 10,
+                    "end": 20,
+                    "material": self.asset_red,
+                    "material_in": 0.0,
+                    "selection": {"candidate_id": "c2", "score": 0.7, "confirmed": True},
+                },
+            ],
+            "contracts": [
+                {"id": 1, "start_frame": 0, "end_frame": 10, "duration_frames": 10, "duration_seconds": 1.0},
+                {"id": 2, "start_frame": 10, "end_frame": 20, "duration_frames": 10, "duration_seconds": 1.0},
+            ],
+            "contract_audit": {
+                "status": "PASSED",
+                "shots": [
+                    {"shot_id": 1, "path": self.asset_blue, "in_sec": 0.0, "status": "PASS", "reason": "ok"},
+                    {"shot_id": 2, "path": self.asset_red, "in_sec": 0.0, "status": "PASS", "reason": "ok"},
+                ],
+            },
+        }
+        c_fp = fingerprint_render_plan(contract_plan)
+        contract_plan["smart_workflow"] = {
+            "schema_version": 1,
+            "status": "approved",
+            "source_events_sha256": c_fp,
+            "approval_sha256": c_fp,
+        }
+        validate_timeline(contract_plan)
+
+        c_plan_path = work_dir / "approved_contract_plan.json"
+        save_plan(contract_plan, c_plan_path)
+
+        swapped_c = swap_shot_asset(c_plan_path, shot_id=2, new_asset_path=self.asset_green, asset_time_s=0.1)
+        self.assertEqual(swapped_c["smart_workflow"]["status"], "proposed")
+        self.assertIsNone(swapped_c["smart_workflow"]["approval_sha256"])
+        self.assertNotIn("contract_audit", swapped_c)
+
+        with self.assertRaises(ValueError) as ctx_c:
+            validate_timeline(swapped_c)
+        self.assertIn("SMART_WORKFLOW_NOT_APPROVED", str(ctx_c.exception))
+
+        # Re-approving a contract-governed plan requires an explicit non-empty override_reason
+        with self.assertRaises(ValueError) as ctx_ovr:
+            reapprove_swapped_plan(c_plan_path, confirmed=True)
+        self.assertIn("CONTRACT_OVERRIDE_REASON_REQUIRED", str(ctx_ovr.exception))
+
+        reapproved_c = reapprove_swapped_plan(
+            c_plan_path,
+            confirmed=True,
+            override_reason="Director approved manual shot swap after visual review",
+        )
+        self.assertEqual(reapproved_c["contract_audit"]["status"], "FORCED")
+        self.assertEqual(reapproved_c["contract_audit"]["shots"][1]["path"], self.asset_green)
+        self.assertAlmostEqual(reapproved_c["contract_audit"]["shots"][1]["in_sec"], 0.1)
+        validate_timeline(reapproved_c)
+
+    @unittest.skipUnless(
+        shutil.which("ffmpeg") and shutil.which("ffprobe"),
+        "ffmpeg and ffprobe are required for audio preservation tests",
+    )
+    def test_audio_preservation_in_render_reassemble_and_swap_and_rebuild(self):
+        work_dir = self.tmp_root / "audio_preserve_test"
+        work_dir.mkdir(parents=True, exist_ok=True)
+
+        clip_a = _make_video_with_sine_audio(work_dir / "clip_a_440.mp4", hex_color="0x2040d0", freq_hz=440, duration_s=1.5)
+        clip_b = _make_video_with_sine_audio(work_dir / "clip_b_880.mp4", hex_color="0xd03020", freq_hz=880, duration_s=1.5)
+        clip_short_audio = _make_video_with_sine_audio(work_dir / "clip_short_660.mp4", hex_color="0x20c040", freq_hz=660, duration_s=0.4)
+        self.assertTrue(_ffprobe_has_audio(Path(clip_a)))
+
+        shot_a = {"shot_id": "A1", "start_s": 0.0, "end_s": 1.0, "selected_asset": clip_a, "asset_time_s": 0.1}
+        shot_short = {"shot_id": "A2", "start_s": 1.0, "end_s": 2.0, "selected_asset": clip_short_audio}
+        shot_img = {"shot_id": "A3", "start_s": 2.0, "end_s": 2.8, "selected_asset": self.asset_img}
+
+        # 1. render_single_shot_segment preserves audio in both opencv and ffmpeg backends
+        for backend in ("opencv", "ffmpeg"):
+            seg_a = Path(render_single_shot_segment(shot_a, work_dir / f"seg_a_{backend}.mp4", width=160, height=90, fps=10.0, backend=backend, preserve_audio=True))
+            self.assertEqual(_read_video_info(seg_a), (10, 160, 90))
+            self.assertTrue(_ffprobe_has_audio(seg_a), f"{backend} backend should preserve audio")
+
+            # Looping shorter audio clip still preserves audio and exact frame count
+            seg_loop = Path(render_single_shot_segment(shot_short, work_dir / f"seg_loop_{backend}.mp4", width=160, height=90, fps=10.0, backend=backend, preserve_audio=True))
+            self.assertEqual(_read_video_info(seg_loop), (10, 160, 90))
+            self.assertTrue(_ffprobe_has_audio(seg_loop), f"{backend} looped segment should preserve audio")
+
+            # preserve_audio=False strips audio
+            seg_silent = Path(render_single_shot_segment(shot_a, work_dir / f"seg_silent_{backend}.mp4", width=160, height=90, fps=10.0, backend=backend, preserve_audio=False))
+            self.assertFalse(_ffprobe_has_audio(seg_silent))
+
+            # Mixed audio + silent image segment reassembly preserves audio
+            seg_img = Path(render_single_shot_segment(shot_img, work_dir / f"seg_img_{backend}.mp4", width=160, height=90, fps=10.0, backend=backend, preserve_audio=True))
+            self.assertFalse(_ffprobe_has_audio(seg_img))
+
+            mixed_out = Path(reassemble_segments([seg_a, seg_img], work_dir / f"mixed_{backend}.mp4", width=160, height=90, fps=10.0, backend=backend, preserve_audio=True))
+            self.assertEqual(_read_video_info(mixed_out), (18, 160, 90))
+            self.assertTrue(_ffprobe_has_audio(mixed_out), f"{backend} mixed reassembly should retain audio")
+
+        # 2. Explicit reference_audio_path remuxed onto silent segments
+        silent_seg_1 = Path(render_single_shot_segment({"shot_id": "S1", "start_s": 0.0, "end_s": 1.0, "selected_asset": self.asset_blue}, work_dir / "s1.mp4", width=160, height=90, fps=10.0))
+        silent_seg_2 = Path(render_single_shot_segment({"shot_id": "S2", "start_s": 1.0, "end_s": 2.0, "selected_asset": self.asset_red}, work_dir / "s2.mp4", width=160, height=90, fps=10.0))
+        remuxed_out = Path(reassemble_segments([silent_seg_1, silent_seg_2], work_dir / "remuxed_ref_audio.mp4", width=160, height=90, fps=10.0, reference_audio_path=clip_a))
+        self.assertEqual(_read_video_info(remuxed_out), (20, 160, 90))
+        self.assertTrue(_ffprobe_has_audio(remuxed_out))
+
+        # 3. End-to-end swap_and_rebuild preserves audio and untouched segment cache
+        for backend in ("opencv", "ffmpeg"):
+            sub_dir = work_dir / f"swap_audio_{backend}"
+            seg_dir = sub_dir / "segments"
+            seg_dir.mkdir(parents=True, exist_ok=True)
+            audio_plan = {
+                "fps": 10.0,
+                "ref_media": self.ref_video,
+                "shots": [
+                    {"shot_id": "S01", "start_s": 0.0, "end_s": 1.0, "selected_asset": clip_a},
+                    {"shot_id": "S02", "start_s": 1.0, "end_s": 2.0, "selected_asset": clip_b},
+                ],
+            }
+            p_path = sub_dir / "audio_plan.json"
+            save_plan(audio_plan, p_path)
+
+            # Warm cache with audio-bearing segments
+            cached = []
+            for idx, sh in enumerate(audio_plan["shots"]):
+                sp = seg_dir / f"shot_{idx:03d}_{sh['shot_id']}.mp4"
+                rendered = render_single_shot_segment(sh, sp, width=160, height=90, fps=10.0, backend=backend, preserve_audio=True)
+                sh["rendered_segment_path"] = rendered
+                cached.append(Path(rendered))
+            save_plan(audio_plan, p_path)
+
+            mtime_s01_before = cached[0].stat().st_mtime_ns
+            time.sleep(0.05)
+
+            out_vid = sub_dir / "rebuilt_with_audio.mp4"
+            summary = swap_and_rebuild(
+                plan_path=p_path,
+                shot_id="S02",
+                new_asset_path=clip_short_audio,
+                segments_dir=seg_dir,
+                output_video_path=out_vid,
+                width=160,
+                height=90,
+                fps=10.0,
+                backend=backend,
+                preserve_audio=True,
+            )
+            self.assertEqual(cached[0].stat().st_mtime_ns, mtime_s01_before)
+            self.assertEqual(len(summary["reused_segments"]), 1)
+            self.assertEqual(len(summary["rendered_segments"]), 1)
+            self.assertEqual(_read_video_info(out_vid), (20, 160, 90))
+            self.assertTrue(_ffprobe_has_audio(out_vid), f"swap_and_rebuild ({backend}) must retain audio stream")
 
 
 if __name__ == "__main__":

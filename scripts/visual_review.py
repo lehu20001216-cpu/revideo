@@ -1157,6 +1157,103 @@ def _find_shot_index(shots: Sequence[Dict[str, Any]], shot_id: Union[str, int]) 
     raise KeyError(f"Shot '{shot_id}' not found in plan (available: {[_get_shot_id(s, i) for i, s in enumerate(shots)]})")
 
 
+def _has_audio_stream(media_path: Optional[Union[str, Path]]) -> bool:
+    """Return True if `media_path` exists and contains at least one audio stream (via ffprobe)."""
+    if not media_path or shutil.which("ffprobe") is None:
+        return False
+    p = Path(media_path)
+    if not p.is_file() or _is_image_file(p):
+        return False
+    try:
+        res = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-select_streams",
+                "a",
+                "-show_entries",
+                "stream=codec_type",
+                "-of",
+                "csv=p=0",
+                str(p),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        return res.returncode == 0 and "audio" in (res.stdout or "")
+    except OSError:
+        return False
+
+
+def _probe_media_duration(media_path: Union[str, Path], default: float = 1.0) -> float:
+    """Return media duration in seconds using ffprobe, falling back to OpenCV frame count / fps."""
+    p = Path(media_path)
+    if shutil.which("ffprobe") is not None and p.is_file():
+        try:
+            res = subprocess.run(
+                [
+                    "ffprobe",
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "format=duration",
+                    "-of",
+                    "csv=p=0",
+                    str(p),
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=False,
+            )
+            if res.returncode == 0:
+                val = float((res.stdout or "").strip().splitlines()[0])
+                if val > 0 and np.isfinite(val):
+                    return val
+        except (OSError, ValueError, IndexError):
+            pass
+
+    cap = cv2.VideoCapture(str(p))
+    if cap.isOpened():
+        try:
+            fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+            frames = float(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0.0)
+            if fps > 0 and np.isfinite(fps) and frames > 0:
+                return frames / fps
+        finally:
+            cap.release()
+    return float(default)
+
+
+def _import_smart_schema_helpers():
+    """Import fingerprint_render_plan and CURRENT_SCHEMA_VERSION from scripts.smart_schema."""
+    try:
+        from scripts.smart_schema import CURRENT_SCHEMA_VERSION, fingerprint_render_plan
+        return fingerprint_render_plan, CURRENT_SCHEMA_VERSION
+    except ImportError:
+        repo_root = str(Path(__file__).resolve().parent.parent)
+        if repo_root not in sys.path:
+            sys.path.insert(0, repo_root)
+        from scripts.smart_schema import CURRENT_SCHEMA_VERSION, fingerprint_render_plan
+        return fingerprint_render_plan, CURRENT_SCHEMA_VERSION
+
+
+def _import_remake_validate_timeline():
+    """Import validate_timeline from scripts.remake."""
+    try:
+        from scripts.remake import validate_timeline
+        return validate_timeline
+    except ImportError:
+        repo_root = str(Path(__file__).resolve().parent.parent)
+        if repo_root not in sys.path:
+            sys.path.insert(0, repo_root)
+        from scripts.remake import validate_timeline
+        return validate_timeline
+
+
 def swap_shot_asset(
     plan_path: Union[str, Path],
     shot_id: Union[str, int],
@@ -1165,13 +1262,41 @@ def swap_shot_asset(
     asset_time_s: Optional[float] = None,
     match_score: Optional[float] = None,
     reason: Optional[str] = None,
+    allow_missing: bool = False,
 ) -> Dict[str, Any]:
     """Update only the specified shot's asset in the plan JSON.
 
-    Records the previous asset in `shot["swap_history"]` and ensures the previous asset
-    is preserved in `shot["alternatives"]` for easy rollback, without modifying any other
-    shots in the plan.
+    Validates that `new_asset_path` exists on disk unless `allow_missing=True` (raising
+    `ValueError` if empty/non-file or `FileNotFoundError` if missing). Records the previous
+    asset in `shot["swap_history"]` and ensures the previous asset is preserved in
+    `shot["alternatives"]` for easy rollback, without modifying any other shots in the plan.
+
+    Safety gate & `remake.py` compatibility:
+        When a plan contains `smart_workflow` metadata (or `contract_audit`), mutating a
+        shot invalidates prior approval signatures and per-shot contract audits. To prevent
+        stale approvals or `SMART_WORKFLOW_APPROVAL_STALE` / `CONTRACT_AUDIT_MISMATCH`
+        inconsistencies when consumed by `scripts/remake.py:validate_timeline()`:
+        - `plan["smart_workflow"]["status"]` is reset to `"proposed"` and
+          `plan["smart_workflow"]["approval_sha256"]` is cleared to `None` (matching
+          `scripts/smart_workflow.py` conventions).
+        - Stale `plan["contract_audit"]` metadata is removed so it must be re-audited.
+        - `shot["selection"]["confirmed"]` is set to `False` if a `selection` dict exists.
+
+        Before passing a swapped smart-workflow plan to `scripts/remake.py`, the user must
+        explicitly re-approve it either via `scripts/smart_workflow.py:approve(...)` (full
+        index/decision/contract re-audit) or via `reapprove_swapped_plan(..., confirmed=True)`
+        (with an explicit `override_reason` if the plan contains `contracts`).
     """
+    if new_asset_path is None or not str(new_asset_path).strip():
+        raise ValueError("new_asset_path must be a non-empty file path")
+    new_asset_str = str(new_asset_path)
+    asset_p = Path(new_asset_str)
+    if not allow_missing:
+        if not asset_p.exists():
+            raise FileNotFoundError(f"Replacement asset file not found: {new_asset_str}")
+        if not asset_p.is_file():
+            raise ValueError(f"Replacement asset path is not a file: {new_asset_str}")
+
     plan = load_plan(plan_path)
     shots = plan.get("shots")
     if not isinstance(shots, list) or not shots:
@@ -1183,7 +1308,6 @@ def swap_shot_asset(
     prev_asset = _get_shot_selected_asset(shot)
     prev_score = _get_shot_match_score(shot)
     prev_time = _get_shot_asset_time_s(shot)
-    new_asset_str = str(new_asset_path)
 
     # Check if new_asset matches an existing alternative to inherit its score/time_s if not specified
     existing_alts = _get_shot_alternatives(shot)
@@ -1233,11 +1357,11 @@ def swap_shot_asset(
 
     if asset_time_s is not None:
         shot["asset_time_s"] = float(asset_time_s)
-        if "material_in" in shot:
+        if "material_in" in shot or "material" in shot:
             shot["material_in"] = float(asset_time_s)
     elif matched_alt is not None and matched_alt.get("time_s") is not None:
         shot["asset_time_s"] = float(matched_alt["time_s"])
-        if "material_in" in shot:
+        if "material_in" in shot or "material" in shot:
             shot["material_in"] = float(matched_alt["time_s"])
 
     if match_score is not None:
@@ -1245,11 +1369,114 @@ def swap_shot_asset(
     elif matched_alt is not None and matched_alt.get("score") is not None:
         shot["match_score"] = float(matched_alt["score"])
 
+    if isinstance(shot.get("selection"), dict):
+        shot["selection"]["confirmed"] = False
+
     shot["status"] = "swapped"
     shot["swapped"] = True
 
+    # Preserve smart_workflow / contract_audit safety gates: reset approval so stale
+    # fingerprints or stale per-shot contract audits are never left on a mutated plan.
+    sw = plan.get("smart_workflow")
+    if isinstance(sw, dict):
+        sw.setdefault("schema_version", 1)
+        sw["status"] = "proposed"
+        sw["approval_sha256"] = None
+
+    if "contract_audit" in plan:
+        plan.pop("contract_audit", None)
+
     dest_path = Path(output_plan_path) if output_plan_path is not None else Path(plan_path)
     save_plan(plan, dest_path)
+    return plan
+
+
+def reapprove_swapped_plan(
+    plan_or_path: Union[Dict[str, Any], str, Path],
+    output_plan_path: Optional[Union[str, Path]] = None,
+    *,
+    confirmed: bool = False,
+    override_reason: Optional[str] = None,
+    validate_with_remake: bool = True,
+) -> Dict[str, Any]:
+    """Re-approve a manually swapped plan after explicit user confirmation.
+
+    Recomputes `smart_workflow.approval_sha256` using `scripts/smart_schema.py:fingerprint_render_plan`
+    and sets `smart_workflow.status = "approved"` so `scripts/remake.py:validate_timeline()`
+    can consume the updated plan.
+
+    Safety invariants:
+    - `confirmed=True` is mandatory; calling without explicit confirmation raises `ValueError`.
+    - If the plan includes `"contracts"`, a non-empty `override_reason` is required to record
+      an explicit `FORCED` `contract_audit` (or the caller should re-run
+      `scripts/smart_workflow.py:approve()` with updated decisions, candidates, and index).
+    - When `validate_with_remake=True` and the plan carries `remake.py` timeline fields
+      (`frames`, `fps_str`), `scripts/remake.py:validate_timeline()` is run to verify the
+      re-approved plan passes all render gates before saving.
+    """
+    if confirmed is not True:
+        raise ValueError("Explicit user confirmation (confirmed=True) is required to re-approve a swapped plan")
+
+    plan, source_path = _resolve_plan_and_path(plan_or_path)
+    shots = plan.get("shots")
+    if not isinstance(shots, list) or not shots:
+        raise ValueError("Plan contains no shots")
+
+    for s in shots:
+        if isinstance(s.get("selection"), dict):
+            s["selection"]["confirmed"] = True
+
+    if "contracts" in plan:
+        if not plan.get("contracts"):
+            raise ValueError("CONTRACTS_REQUIRED: Plan contains an empty contracts list")
+        clean_reason = str(override_reason or "").strip()
+        if not clean_reason:
+            raise ValueError(
+                "CONTRACT_OVERRIDE_REASON_REQUIRED: Swapped plan contains contracts; "
+                "either re-approve via smart_workflow.approve() or supply a non-empty override_reason"
+            )
+        audit_shots: List[Dict[str, Any]] = []
+        for idx, s in enumerate(shots):
+            sid = s.get("id", _get_shot_id(s, idx))
+            s_path = s.get("material") or s.get("selected_asset")
+            if "material" not in s and s_path:
+                s["material"] = s_path
+            if s.get("material_in") is None:
+                s["material_in"] = float(s.get("asset_time_s") or 0.0)
+            audit_shots.append(
+                {
+                    "shot_id": sid,
+                    "path": s_path,
+                    "in_sec": float(s["material_in"]),
+                    "status": "FORCED",
+                    "semantic_status": "MANUAL_OVERRIDE",
+                    "transition_status": "MANUAL_OVERRIDE",
+                    "reason": clean_reason,
+                }
+            )
+        plan["contract_audit"] = {
+            "status": "FORCED",
+            "shots": audit_shots,
+        }
+
+    fingerprint_render_plan, schema_version = _import_smart_schema_helpers()
+    fp = fingerprint_render_plan(plan)
+
+    sw = plan.get("smart_workflow")
+    if not isinstance(sw, dict):
+        sw = {}
+    sw["schema_version"] = sw.get("schema_version", schema_version)
+    sw["status"] = "approved"
+    sw["approval_sha256"] = fp
+    plan["smart_workflow"] = sw
+
+    if validate_with_remake and "frames" in plan and "fps_str" in plan:
+        validate_timeline = _import_remake_validate_timeline()
+        validate_timeline(plan)
+
+    dest = Path(output_plan_path) if output_plan_path is not None else source_path
+    if dest is not None:
+        save_plan(plan, dest)
     return plan
 
 
@@ -1271,6 +1498,7 @@ def _render_segment_opencv(
     fps: float,
     num_frames: int,
     asset_time_s: float = 0.0,
+    preserve_audio: bool = True,
 ) -> None:
     tmp_path = output_path.with_name(f".tmp_{os.getpid()}_{output_path.name}")
     writer = _open_video_writer(tmp_path, width, height, fps)
@@ -1324,6 +1552,45 @@ def _render_segment_opencv(
     finally:
         writer.release()
 
+    # Remux trimmed/looped audio from the source clip when available; gracefully fall back
+    # to the silent OpenCV video if no audio stream exists or ffmpeg is unavailable.
+    if (
+        preserve_audio
+        and asset_path
+        and Path(asset_path).is_file()
+        and not _is_image_file(Path(asset_path))
+        and shutil.which("ffmpeg") is not None
+        and _has_audio_stream(asset_path)
+    ):
+        duration_s = num_frames / float(fps)
+        muxed_path = output_path.with_name(f".mux_{os.getpid()}_{output_path.name}")
+        try:
+            cmd = [
+                "ffmpeg", "-v", "error", "-y",
+                "-i", str(tmp_path),
+                "-stream_loop", "-1",
+                "-ss", f"{max(0.0, asset_time_s):.4f}",
+                "-i", str(asset_path),
+                "-map", "0:v:0",
+                "-map", "1:a:0",
+                "-c:v", "copy",
+                "-af", f"aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,apad,atrim=0:{duration_s:.6f},asetpts=PTS-STARTPTS",
+                "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k",
+                "-t", f"{duration_s:.6f}",
+                str(muxed_path),
+            ]
+            res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            if res.returncode == 0 and muxed_path.is_file():
+                os.replace(str(muxed_path), str(output_path))
+                if tmp_path.exists():
+                    tmp_path.unlink()
+                return
+        except OSError:
+            pass
+        finally:
+            if muxed_path.exists():
+                muxed_path.unlink()
+
     os.replace(str(tmp_path), str(output_path))
 
 
@@ -1335,6 +1602,7 @@ def _render_segment_ffmpeg(
     fps: float,
     num_frames: int,
     asset_time_s: float = 0.0,
+    preserve_audio: bool = True,
 ) -> None:
     if shutil.which("ffmpeg") is None:
         raise RuntimeError("FFmpeg backend requested, but 'ffmpeg' was not found on PATH")
@@ -1363,17 +1631,36 @@ def _render_segment_ffmpeg(
                 str(tmp_path),
             ]
         else:
-            cmd = [
-                "ffmpeg", "-v", "error", "-y",
-                "-stream_loop", "-1",
-                "-ss", f"{max(0.0, asset_time_s):.4f}",
-                "-i", str(asset_path),
-                "-frames:v", str(num_frames),
-                "-vf", vf,
-                "-r", str(fps),
-                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "28", "-pix_fmt", "yuv420p", "-an",
-                str(tmp_path),
-            ]
+            has_audio = preserve_audio and _has_audio_stream(asset_path)
+            if has_audio:
+                cmd = [
+                    "ffmpeg", "-v", "error", "-y",
+                    "-stream_loop", "-1",
+                    "-ss", f"{max(0.0, asset_time_s):.4f}",
+                    "-i", str(asset_path),
+                    "-map", "0:v:0",
+                    "-map", "0:a:0",
+                    "-frames:v", str(num_frames),
+                    "-vf", vf,
+                    "-r", str(fps),
+                    "-af", f"aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,apad,atrim=0:{duration_s:.6f},asetpts=PTS-STARTPTS",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-crf", "28", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k",
+                    "-t", f"{duration_s:.6f}",
+                    str(tmp_path),
+                ]
+            else:
+                cmd = [
+                    "ffmpeg", "-v", "error", "-y",
+                    "-stream_loop", "-1",
+                    "-ss", f"{max(0.0, asset_time_s):.4f}",
+                    "-i", str(asset_path),
+                    "-frames:v", str(num_frames),
+                    "-vf", vf,
+                    "-r", str(fps),
+                    "-c:v", "libx264", "-preset", "ultrafast", "-crf", "28", "-pix_fmt", "yuv420p", "-an",
+                    str(tmp_path),
+                ]
         subprocess.run(cmd, check=True)
         os.replace(str(tmp_path), str(output_path))
     except Exception:
@@ -1389,11 +1676,14 @@ def render_single_shot_segment(
     height: int = 360,
     fps: float = 30.0,
     backend: str = "opencv",
+    preserve_audio: bool = True,
 ) -> str:
     """Render a single shot segment (trim/loop/resize) to `output_segment_path`.
 
     Supports both video assets (trim from `asset_time_s`, looping if shorter than shot
-    duration) and static image assets (held for the full shot duration).
+    duration) and static image assets (held for the full shot duration). When
+    `preserve_audio=True` (default), preserves/trims/loops the source clip's audio track
+    when present (falling back gracefully to silent video if absent or ffmpeg is unavailable).
     """
     if width <= 0 or height <= 0:
         raise ValueError(f"Invalid output dimensions: {width}x{height}")
@@ -1410,13 +1700,115 @@ def render_single_shot_segment(
 
     backend_norm = backend.lower().strip()
     if backend_norm == "opencv":
-        _render_segment_opencv(asset_path, out_p, int(width), int(height), float(fps), num_frames, asset_time_s)
+        _render_segment_opencv(
+            asset_path,
+            out_p,
+            int(width),
+            int(height),
+            float(fps),
+            num_frames,
+            asset_time_s,
+            preserve_audio=preserve_audio,
+        )
     elif backend_norm == "ffmpeg":
-        _render_segment_ffmpeg(asset_path, out_p, int(width), int(height), float(fps), num_frames, asset_time_s)
+        _render_segment_ffmpeg(
+            asset_path,
+            out_p,
+            int(width),
+            int(height),
+            float(fps),
+            num_frames,
+            asset_time_s,
+            preserve_audio=preserve_audio,
+        )
     else:
         raise ValueError(f"Unsupported render backend: {backend!r} (expected 'opencv' or 'ffmpeg')")
 
     return str(out_p)
+
+
+def _mux_external_audio(video_path: Path, audio_source_path: Path, output_path: Path) -> bool:
+    """Mux an external audio source onto `video_path` (trimmed/padded to video duration)."""
+    if shutil.which("ffmpeg") is None or not _has_audio_stream(audio_source_path):
+        return False
+    video_dur = _probe_media_duration(video_path, default=0.0)
+    muxed_path = output_path.with_name(f".mux_{os.getpid()}_{output_path.name}")
+    try:
+        cmd = [
+            "ffmpeg", "-v", "error", "-y",
+            "-i", str(video_path),
+            "-i", str(audio_source_path),
+            "-map", "0:v:0",
+            "-map", "1:a:0",
+            "-c:v", "copy",
+        ]
+        if video_dur > 0:
+            cmd.extend([
+                "-af", f"aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,apad,atrim=0:{video_dur:.6f},asetpts=PTS-STARTPTS",
+                "-t", f"{video_dur:.6f}",
+            ])
+        cmd.extend(["-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k", str(muxed_path)])
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if res.returncode == 0 and muxed_path.is_file():
+            os.replace(str(muxed_path), str(output_path))
+            return True
+    except OSError:
+        pass
+    finally:
+        if muxed_path.exists():
+            muxed_path.unlink()
+    return False
+
+
+def _mux_segment_audios_onto_video(
+    video_path: Path,
+    segment_paths: Sequence[Path],
+    seg_has_audio: Sequence[bool],
+    output_path: Path,
+) -> bool:
+    """Concatenate audio tracks from `segment_paths` (inserting silence for silent segments) and mux onto `video_path`."""
+    if shutil.which("ffmpeg") is None or not any(seg_has_audio):
+        return False
+
+    muxed_path = output_path.with_name(f".mux_{os.getpid()}_{output_path.name}")
+    try:
+        cmd: List[str] = ["ffmpeg", "-v", "error", "-y", "-i", str(video_path)]
+        filter_parts: List[str] = []
+        concat_labels: List[str] = []
+        next_in_idx = 1
+
+        for i, (seg, has_a) in enumerate(zip(segment_paths, seg_has_audio)):
+            seg_dur = max(0.001, _probe_media_duration(seg, default=1.0))
+            if has_a:
+                cmd.extend(["-i", str(seg)])
+                filter_parts.append(
+                    f"[{next_in_idx}:a:0]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,"
+                    f"apad,atrim=0:{seg_dur:.6f},asetpts=PTS-STARTPTS[a{i}]"
+                )
+                next_in_idx += 1
+            else:
+                filter_parts.append(f"anullsrc=r=44100:cl=stereo:d={seg_dur:.6f}[a{i}]")
+            concat_labels.append(f"[a{i}]")
+
+        filter_parts.append(f"{''.join(concat_labels)}concat=n={len(segment_paths)}:v=0:a=1[aout]")
+        cmd.extend([
+            "-filter_complex", ";".join(filter_parts),
+            "-map", "0:v:0",
+            "-map", "[aout]",
+            "-c:v", "copy",
+            "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k",
+            str(muxed_path),
+        ])
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if res.returncode == 0 and muxed_path.is_file():
+            os.replace(str(muxed_path), str(output_path))
+            return True
+    except OSError:
+        pass
+    finally:
+        if muxed_path.exists():
+            muxed_path.unlink()
+    return False
 
 
 def reassemble_segments(
@@ -1426,8 +1818,17 @@ def reassemble_segments(
     height: Optional[int] = None,
     fps: Optional[float] = None,
     backend: str = "opencv",
+    preserve_audio: bool = True,
+    audio_source: Optional[Union[str, Path]] = None,
+    reference_audio_path: Optional[Union[str, Path]] = None,
 ) -> str:
-    """Concatenate ordered shot segments into a single output video without re-rendering untouched shots."""
+    """Concatenate ordered shot segments into a single output video without re-rendering untouched shots.
+
+    When `audio_source` (or `reference_audio_path`) is provided, its audio track is remuxed
+    onto the concatenated video. Otherwise, when `preserve_audio=True` (default) and any
+    segment contains an audio stream, segment audio tracks are concatenated (inserting
+    aligned silence for silent segments) and preserved in the output video.
+    """
     if not segment_paths:
         raise ValueError("segment_paths must not be empty")
 
@@ -1436,8 +1837,19 @@ def reassemble_segments(
         if not p.is_file():
             raise FileNotFoundError(f"Segment file not found: {p}")
 
+    ext_audio_raw = audio_source or reference_audio_path
+    ext_audio_path: Optional[Path] = None
+    if ext_audio_raw is not None:
+        ext_audio_path = Path(ext_audio_raw).resolve()
+        if not ext_audio_path.is_file():
+            raise FileNotFoundError(f"Audio source file not found: {ext_audio_path}")
+
     out_p = Path(output_video_path).resolve()
     out_p.parent.mkdir(parents=True, exist_ok=True)
+
+    seg_has_audio = [_has_audio_stream(p) for p in resolved_paths] if (preserve_audio and ext_audio_path is None) else [False] * len(resolved_paths)
+    any_seg_audio = any(seg_has_audio)
+    all_seg_audio = all(seg_has_audio) and any_seg_audio
 
     backend_norm = backend.lower().strip()
     if backend_norm == "ffmpeg":
@@ -1451,21 +1863,61 @@ def reassemble_segments(
                 for seg in resolved_paths:
                     escaped = seg.as_posix().replace("'", "'\\''")
                     fh.write(f"file '{escaped}'\n")
-            cmd_copy = [
-                "ffmpeg", "-v", "error", "-y",
-                "-f", "concat", "-safe", "0", "-i", str(concat_file),
-                "-c", "copy", str(tmp_out),
-            ]
-            res = subprocess.run(cmd_copy, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            if res.returncode != 0:
-                cmd_reencode = [
+
+            if ext_audio_path is not None or not preserve_audio or not any_seg_audio:
+                cmd_copy = [
                     "ffmpeg", "-v", "error", "-y",
                     "-f", "concat", "-safe", "0", "-i", str(concat_file),
-                    "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23", "-pix_fmt", "yuv420p",
-                    str(tmp_out),
+                    "-c:v", "copy", "-an", str(tmp_out),
                 ]
-                subprocess.run(cmd_reencode, check=True)
-            os.replace(str(tmp_out), str(out_p))
+                res = subprocess.run(cmd_copy, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                if res.returncode != 0:
+                    cmd_reencode = [
+                        "ffmpeg", "-v", "error", "-y",
+                        "-f", "concat", "-safe", "0", "-i", str(concat_file),
+                        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23", "-pix_fmt", "yuv420p", "-an",
+                        str(tmp_out),
+                    ]
+                    subprocess.run(cmd_reencode, check=True)
+                if ext_audio_path is not None and _mux_external_audio(tmp_out, ext_audio_path, out_p):
+                    return str(out_p)
+                os.replace(str(tmp_out), str(out_p))
+            elif all_seg_audio:
+                cmd_copy = [
+                    "ffmpeg", "-v", "error", "-y",
+                    "-f", "concat", "-safe", "0", "-i", str(concat_file),
+                    "-c", "copy", str(tmp_out),
+                ]
+                res = subprocess.run(cmd_copy, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                if res.returncode != 0:
+                    cmd_reencode = [
+                        "ffmpeg", "-v", "error", "-y",
+                        "-f", "concat", "-safe", "0", "-i", str(concat_file),
+                        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23", "-pix_fmt", "yuv420p",
+                        "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k",
+                        str(tmp_out),
+                    ]
+                    subprocess.run(cmd_reencode, check=True)
+                os.replace(str(tmp_out), str(out_p))
+            else:
+                # Mixed audio & silent segments: concat video first, then mux aligned segment audio
+                cmd_v = [
+                    "ffmpeg", "-v", "error", "-y",
+                    "-f", "concat", "-safe", "0", "-i", str(concat_file),
+                    "-c:v", "copy", "-an", str(tmp_out),
+                ]
+                res = subprocess.run(cmd_v, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                if res.returncode != 0:
+                    cmd_v_re = [
+                        "ffmpeg", "-v", "error", "-y",
+                        "-f", "concat", "-safe", "0", "-i", str(concat_file),
+                        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23", "-pix_fmt", "yuv420p", "-an",
+                        str(tmp_out),
+                    ]
+                    subprocess.run(cmd_v_re, check=True)
+                if _mux_segment_audios_onto_video(tmp_out, resolved_paths, seg_has_audio, out_p):
+                    return str(out_p)
+                os.replace(str(tmp_out), str(out_p))
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
             if tmp_out.exists():
@@ -1512,7 +1964,15 @@ def reassemble_segments(
     finally:
         writer.release()
 
-    os.replace(str(tmp_out), str(out_p))
+    try:
+        if ext_audio_path is not None and _mux_external_audio(tmp_out, ext_audio_path, out_p):
+            return str(out_p)
+        if preserve_audio and any_seg_audio and _mux_segment_audios_onto_video(tmp_out, resolved_paths, seg_has_audio, out_p):
+            return str(out_p)
+        os.replace(str(tmp_out), str(out_p))
+    finally:
+        if tmp_out.exists():
+            tmp_out.unlink()
     return str(out_p)
 
 
@@ -1532,11 +1992,17 @@ def swap_and_rebuild(
     match_score: Optional[float] = None,
     reason: Optional[str] = None,
     backend: str = "opencv",
+    preserve_audio: bool = True,
+    audio_source: Optional[Union[str, Path]] = None,
+    reference_audio_path: Optional[Union[str, Path]] = None,
+    allow_missing: bool = False,
 ) -> Dict[str, Any]:
     """End-to-end single-shot swap, partial re-render, video reassembly, and report refresh.
 
     Untouched shots reuse their existing cached segment files without re-rendering.
-    Only the targeted shot (and any missing cache entries) are rendered.
+    Only the targeted shot (and any missing cache entries) are rendered. Audio tracks
+    are preserved by default (`preserve_audio=True`), or an explicit `audio_source` /
+    `reference_audio_path` can be remuxed onto the final video.
     """
     target_plan_path = Path(output_plan_path) if output_plan_path is not None else Path(plan_path)
     plan = swap_shot_asset(
@@ -1547,6 +2013,7 @@ def swap_and_rebuild(
         asset_time_s=asset_time_s,
         match_score=match_score,
         reason=reason,
+        allow_missing=allow_missing,
     )
 
     shots = plan.get("shots", [])
@@ -1575,6 +2042,7 @@ def swap_and_rebuild(
                 height=height,
                 fps=render_fps,
                 backend=backend,
+                preserve_audio=preserve_audio,
             )
             shot["rendered_segment_path"] = rendered
             segment_paths.append(rendered)
@@ -1593,6 +2061,7 @@ def swap_and_rebuild(
                 height=height,
                 fps=render_fps,
                 backend=backend,
+                preserve_audio=preserve_audio,
             )
             shot["rendered_segment_path"] = rendered
             segment_paths.append(rendered)
@@ -1605,6 +2074,9 @@ def swap_and_rebuild(
         height=height,
         fps=render_fps,
         backend=backend,
+        preserve_audio=preserve_audio,
+        audio_source=audio_source,
+        reference_audio_path=reference_audio_path,
     )
     plan["remake_video"] = final_video
     saved_plan_path = save_plan(plan, target_plan_path)
@@ -1683,6 +2155,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_swap.add_argument("--height", type=int, default=360, help="Segment render height (default: 360).")
     p_swap.add_argument("--fps", type=float, default=None, help="Segment render FPS (defaults to plan fps or 30).")
     p_swap.add_argument("--backend", choices=("opencv", "ffmpeg"), default="opencv", help="Render/reassembly backend.")
+    p_swap.add_argument("--no-audio", action="store_true", help="Strip audio instead of preserving/remuxing audio tracks.")
+    p_swap.add_argument("--audio-source", default=None, help="Optional external audio/video file whose audio track is remuxed onto the reassembled video.")
+    p_swap.add_argument("--allow-missing", action="store_true", help="Allow swapping to a nonexistent asset path (useful for dry-run workflows).")
 
     return parser
 
@@ -1738,6 +2213,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 match_score=args.match_score,
                 reason=args.reason,
                 backend=args.backend,
+                preserve_audio=not args.no_audio,
+                audio_source=args.audio_source,
+                allow_missing=args.allow_missing,
             )
             print(json.dumps({"status": "ok", **summary}, ensure_ascii=False))
             return 0
@@ -1752,6 +2230,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             asset_time_s=args.asset_time,
             match_score=args.match_score,
             reason=args.reason,
+            allow_missing=args.allow_missing,
         )
         result: Dict[str, Any] = {
             "status": "ok",
