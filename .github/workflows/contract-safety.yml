@@ -31,7 +31,10 @@ jobs:
             scripts/material_index.py scripts/smart_match.py \
             scripts/smart_reference.py scripts/asset_sourcing.py \
             scripts/smart_compose.py scripts/smart_workflow.py \
-            scripts/remake.py tests/test_contract_safety_regression.py
+            scripts/remake.py scripts/analyze.py \
+            scripts/check.py scripts/scorecard.py \
+            tests/test_contract_safety_regression.py \
+            tests/test_e2e_replication.py tests/benchmark_replication.py
       - name: Run contract safety tests
         run: python -m unittest discover -s tests -p test_contract_safety_regression.py -v
       - name: Run existing composition and contract tests

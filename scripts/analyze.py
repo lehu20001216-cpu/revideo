@@ -3,14 +3,25 @@
   --rea   rea-video decompose 的 breakdown.json，切点以它为准，PySceneDetect 只做对照
   --song  原声出自的整首歌，算出参考片音轨在歌里的起点（song_offset）
 事件帧只报告离鼓点多远，绝不吸附到拍点上：原片画面常比鼓点早 1 帧，这本身要照搬。"""
-import argparse, json, os, subprocess
+import argparse, json, os, subprocess, wave
 
 import cv2
-import librosa
 import numpy as np
-from scipy.signal import find_peaks
 
-from reference_review import attach, has_review
+try:
+    import librosa
+except ImportError:
+    librosa = None
+
+try:
+    from scipy.signal import find_peaks as _scipy_find_peaks
+except ImportError:
+    _scipy_find_peaks = None
+
+try:
+    from reference_review import attach, has_review
+except ImportError:
+    from scripts.reference_review import attach, has_review
 
 try:
     from smart_inspect import generate_rhythm_inspector
@@ -55,6 +66,30 @@ def change_signal(g):
     return area, boxes, peak
 
 
+def _find_peaks(x, height=None, distance=1):
+    """使用 scipy.signal.find_peaks；未安装 scipy 时使用纯 NumPy 局部峰值回退。"""
+    if _scipy_find_peaks is not None:
+        return _scipy_find_peaks(x, height=height, distance=distance)
+    arr = np.asarray(x, dtype=np.float64)
+    n = len(arr)
+    if n < 3:
+        return np.array([], dtype=int), {}
+    candidates = [
+        i for i in range(1, n - 1)
+        if arr[i] > arr[i - 1] and arr[i] >= arr[i + 1]
+        and (height is None or arr[i] >= height)
+    ]
+    if distance > 1 and len(candidates) > 1:
+        # 按峰高降序做非极大值抑制，保持与 scipy.signal.find_peaks 一致的距离约束
+        order = sorted(candidates, key=lambda idx: (-arr[idx], idx))
+        selected = []
+        for idx in order:
+            if all(abs(idx - kept) >= distance for kept in selected):
+                selected.append(idx)
+        candidates = sorted(selected)
+    return np.array(candidates, dtype=int), {}
+
+
 def detect_events(area, peak):
     """三种事件帧：
     尖峰 = 比前后几帧都明显高的单帧变化；
@@ -62,7 +97,7 @@ def detect_events(area, peak):
     持续高的段落 = 连续运动（扫光、推拉），段内的尖峰不当事件。"""
     base = np.array([np.median(np.r_[area[max(0, i - 4):i], area[i + 1:i + 5]]) for i in range(len(area))])
     score = area / (base + 0.003)
-    peaks, _ = find_peaks(score, height=4, distance=2)
+    peaks, _ = _find_peaks(score, height=4, distance=2)
     peaks = [int(p) for p in peaks if area[p] > 0.004]
     moving = base > 0.02                       # 前后几帧本身就在变
     cont, s = [], None
@@ -76,15 +111,90 @@ def detect_events(area, peak):
     return peaks, onsets, cont, score
 
 
-def scenedetect_cuts(v):
-    from scenedetect import detect, AdaptiveDetector
-    return [a.frame_num for a, _ in detect(v, AdaptiveDetector(min_scene_len=4))][1:]
+def _fallback_cuts(gray, area, min_scene_len=4):
+    """未安装 scenedetect 时的确定性硬切检测回退（基于灰度帧大面积突变 + 局部基线对比）。"""
+    n = len(area)
+    if n < 2:
+        return []
+    mad = np.zeros(n, dtype=np.float64)
+    for i in range(1, n):
+        mad[i] = float(np.abs(gray[i] - gray[i - 1]).mean())
+    base_area = np.array([np.median(np.r_[area[max(0, i - 4):i], area[i + 1:i + 5]]) for i in range(n)])
+    base_mad = np.array([np.median(np.r_[mad[max(0, i - 4):i], mad[i + 1:i + 5]]) for i in range(n)])
+    raw = [
+        i for i in range(1, n)
+        if (area[i] >= 0.35 and area[i] >= base_area[i] + 0.20)
+        or (mad[i] >= 22.0 and mad[i] >= base_mad[i] * 2.5 + 10.0)
+    ]
+    cuts = []
+    for idx in raw:
+        if not cuts or idx - cuts[-1] >= min_scene_len:
+            cuts.append(idx)
+        elif mad[idx] > mad[cuts[-1]]:
+            cuts[-1] = idx
+    return cuts
+
+
+def scenedetect_cuts(v, gray=None, area=None):
+    try:
+        from scenedetect import detect, AdaptiveDetector
+        return [a.frame_num for a, _ in detect(v, AdaptiveDetector(min_scene_len=4))][1:]
+    except ImportError:
+        if gray is None or area is None:
+            w, h, _, _ = probe(v)
+            gray = gray_frames(v, w, h)
+            area, _, _ = change_signal(gray)
+        return _fallback_cuts(gray, area, min_scene_len=4)
+
+
+def _drums_fallback(wav_path, fps):
+    """未安装 librosa 时的纯 NumPy 打击乐/瞬态起音检测回退。"""
+    with wave.open(wav_path, 'rb') as wf:
+        sr = wf.getframerate() or 22050
+        n_ch = wf.getnchannels() or 1
+        sw = wf.getsampwidth()
+        raw = wf.readframes(wf.getnframes())
+    if not raw or sw != 2:
+        return 0.0, [], (lambda _f: 0.0)
+    samples = np.frombuffer(raw, dtype=np.int16).astype(np.float64) / 32768.0
+    if n_ch > 1:
+        samples = samples.reshape(-1, n_ch).mean(axis=1)
+    hop = 256
+    n_frames = len(samples) // hop
+    if n_frames < 3:
+        return 0.0, [], (lambda _f: 0.0)
+    chunks = samples[:n_frames * hop].reshape(n_frames, hop)
+    rms = np.sqrt(np.mean(chunks ** 2, axis=1))
+    env = np.maximum(0.0, np.diff(rms, prepend=rms[0]))
+    env_max = float(env.max())
+    if env_max > 1e-6:
+        env = env / env_max
+    else:
+        env = np.zeros_like(env)
+    tt = np.arange(len(env)) * hop / float(sr)
+    env_at = lambda f: round(float(env[(tt >= (f - 1) / fps) & (tt <= (f + 1) / fps)].max(initial=0)), 2)
+    min_dist = max(1, int(round(0.15 * sr / hop)))
+    on, _ = _find_peaks(env, height=0.25, distance=min_dist)
+    if len(on) == 0:
+        return 0.0, [], env_at
+    t = tt[on]
+    s = env[on] / (env[on].max() or 1.0)
+    if len(t) >= 2:
+        med_dt = float(np.median(np.diff(t)))
+        tempo = 60.0 / med_dt if med_dt > 1e-3 else 0.0
+    else:
+        tempo = 0.0
+    return round(tempo, 1), [{'f': int(round(x * fps)), 't': round(float(x), 3), 's': round(float(k), 2)}
+                             for x, k in zip(t, s)], env_at
 
 
 def drums(v, fps):
     """HPSS 打击乐成分的起音峰。返回 (BPM, [{f, t, s}], env_at)：
     f 按 round(t*fps)，s 是 0–1 强度；env_at(f) = 视频第 f 帧 ±1 帧内打击乐包络的最大值（相对全片最大，0–1）。"""
-    y, sr = librosa.load(audio_wav(v), sr=22050, mono=True)
+    wav_path = audio_wav(v)
+    if librosa is None:
+        return _drums_fallback(wav_path, fps)
+    y, sr = librosa.load(wav_path, sr=22050, mono=True)
     _, perc = librosa.effects.hpss(y)
     env = librosa.onset.onset_strength(y=perc, sr=sr, hop_length=256)
     env = env / (env.max() or 1)
@@ -140,7 +250,7 @@ def main():
     area, boxes, peak = change_signal(g)
     peaks, onsets, cont, score = detect_events(area, peak)
 
-    sd = scenedetect_cuts(o.video)
+    sd = scenedetect_cuts(o.video, gray=g, area=area)
     if o.rea:
         cuts = [s['start_frame'] for s in json.load(open(o.rea, encoding='utf-8'))['shots']][1:]
         cut_src = 'rea-video'
@@ -214,7 +324,7 @@ def main():
 
 
 def tool_versions():
-    v = {'librosa': librosa.__version__, 'opencv': cv2.__version__}
+    v = {'librosa': librosa.__version__ if librosa is not None else 'fallback', 'opencv': cv2.__version__}
     try:
         import scenedetect; v['scenedetect'] = scenedetect.__version__
     except ImportError:

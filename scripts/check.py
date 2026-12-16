@@ -80,19 +80,55 @@ def score(ev_path, key):
     return ok
 
 
-def ssim(ref, new):
-    def timing(path):
-        stream = json.loads(subprocess.check_output([
-            'ffprobe', '-v', 'error', '-count_frames', '-select_streams', 'v:0',
-            '-show_entries', 'stream=nb_read_frames,avg_frame_rate,r_frame_rate,time_base',
-            '-of', 'json', path]))['streams'][0]
-        return (int(stream['nb_read_frames']), Fraction(stream['avg_frame_rate']),
-                Fraction(stream['r_frame_rate']), Fraction(stream['time_base']))
-    rt, nt = timing(ref), timing(new)
+def _video_timing(path):
+    """读取视频流帧数、CFR 帧率与时间基；缺失或损坏时抛出异常。"""
+    stream = json.loads(subprocess.check_output([
+        'ffprobe', '-v', 'error', '-count_frames', '-select_streams', 'v:0',
+        '-show_entries', 'stream=nb_read_frames,avg_frame_rate,r_frame_rate,time_base,duration',
+        '-of', 'json', path], stderr=subprocess.PIPE))['streams'][0]
+    dur = float(stream['duration']) if stream.get('duration') is not None else None
+    return (int(stream['nb_read_frames']), Fraction(stream['avg_frame_rate']),
+            Fraction(stream['r_frame_rate']), Fraction(stream['time_base']), dur)
+
+
+def ssim_metrics(ref, new, min_ssim=0.9):
+    """计算逐帧 SSIM 并返回结构化指标，不因损坏/缺失输入抛出未捕获异常。"""
+    try:
+        rt, nt = _video_timing(ref), _video_timing(new)
+    except (subprocess.CalledProcessError, OSError, KeyError, IndexError, ValueError, ZeroDivisionError) as exc:
+        return {
+            'ok': False,
+            'error': f'无法读取视频流：{exc}',
+            'frames_ref': None,
+            'frames_new': None,
+            'fps_ref': None,
+            'fps_new': None,
+            'cfr_match': False,
+            'compared_frames': 0,
+            'median_ssim': None,
+            'min_ssim': None,
+            'worst_frame': None,
+            'below_threshold_frames': [],
+            'threshold': float(min_ssim),
+        }
     want = rt[0]
-    if want <= 0 or rt[:3] != nt[:3] or rt[1] != rt[2] or rt[3] <= 0 or nt[3] <= 0:
-        print(f'FAIL 帧数/帧率不一致或非 CFR：参考 {rt}，复刻 {nt}')
-        return False
+    cfr_ok = (want > 0 and rt[:3] == nt[:3] and rt[1] == rt[2] and rt[3] > 0 and nt[3] > 0)
+    if not cfr_ok:
+        return {
+            'ok': False,
+            'error': f'帧数/帧率不一致或非 CFR：参考 {rt[:4]}，复刻 {nt[:4]}',
+            'frames_ref': rt[0],
+            'frames_new': nt[0],
+            'fps_ref': float(rt[1]),
+            'fps_new': float(nt[1]),
+            'cfr_match': False,
+            'compared_frames': 0,
+            'median_ssim': None,
+            'min_ssim': None,
+            'worst_frame': None,
+            'below_threshold_frames': [],
+            'threshold': float(min_ssim),
+        }
     # 容器 time_base 可不同；按已核对的 CFR 帧号重建共同时间轴，禁止末帧重复。
     filters = (f'[0:v]settb=AVTB,setpts=N/({rt[1]})/TB[a];'
                f'[1:v]settb=AVTB,setpts=N/({rt[1]})/TB[b];'
@@ -101,12 +137,48 @@ def ssim(ref, new):
                        capture_output=True, text=True, errors='ignore')
     v = np.array([float(x) for x in re.findall(r'All:([0-9.]+)', p.stdout)])
     if p.returncode or len(v) != want:
-        print(f'FAIL ffmpeg 退出码 {p.returncode}，比了 {len(v)} 帧，参考片 {want} 帧')
+        return {
+            'ok': False,
+            'error': f'ffmpeg 退出码 {p.returncode}，比了 {len(v)} 帧，参考片 {want} 帧',
+            'frames_ref': rt[0],
+            'frames_new': nt[0],
+            'fps_ref': float(rt[1]),
+            'fps_new': float(nt[1]),
+            'cfr_match': True,
+            'compared_frames': int(len(v)),
+            'median_ssim': None,
+            'min_ssim': None,
+            'worst_frame': None,
+            'below_threshold_frames': [],
+            'threshold': float(min_ssim),
+        }
+    bad = np.nonzero(v < float(min_ssim))[0].tolist()
+    return {
+        'ok': not bad,
+        'error': None,
+        'frames_ref': rt[0],
+        'frames_new': nt[0],
+        'fps_ref': float(rt[1]),
+        'fps_new': float(nt[1]),
+        'cfr_match': True,
+        'compared_frames': int(len(v)),
+        'median_ssim': round(float(np.median(v)), 4),
+        'min_ssim': round(float(v.min()), 4),
+        'worst_frame': int(v.argmin()),
+        'below_threshold_frames': bad,
+        'threshold': float(min_ssim),
+    }
+
+
+def ssim(ref, new):
+    m = ssim_metrics(ref, new, min_ssim=0.9)
+    if m['error']:
+        print(f"FAIL {m['error']}")
         return False
-    bad = np.nonzero(v < 0.9)[0].tolist()
-    print(f'{len(v)} 帧  SSIM 中位 {np.median(v):.4f}  最低 {v.min():.4f}（第 {int(v.argmin())} 帧）  低于 0.9：{bad[:40]}')
-    print('PASS' if not bad else 'FAIL')
-    return not bad
+    print(f"{m['compared_frames']} 帧  SSIM 中位 {m['median_ssim']:.4f}  最低 {m['min_ssim']:.4f}"
+          f"（第 {m['worst_frame']} 帧）  低于 0.9：{m['below_threshold_frames'][:40]}")
+    print('PASS' if m['ok'] else 'FAIL')
+    return m['ok']
 
 
 def side(ref, new, out):
@@ -202,22 +274,100 @@ def _loudness(path):
     return (float(i.group(1)), float(p.group(1))) if i and p else None
 
 
-def loudness(ref, out):
-    """只报数字；成片没有独立原声轨时不下 6–12 dB 判定。"""
+def loudness_metrics(ref, out):
+    """测量参考与成片响度并返回结构化结果。"""
     a, b = _loudness(ref), _loudness(out)
     if a is None or b is None:
-        print('FAIL_LOUDNESS 无法测量（缺音轨或 ffmpeg 失败）')
-        return False
-    print(f'参考 I={a[0]:.1f} LUFS  Peak={a[1]:.1f} dBFS')
-    print(f'成片 I={b[0]:.1f} LUFS  Peak={b[1]:.1f} dBFS  ΔI={b[0] - a[0]:+.1f} LU')
+        return {
+            'ok': False,
+            'error': '无法测量（缺音轨或 ffmpeg 失败）',
+            'ref_lufs': None,
+            'ref_peak_dbfs': None,
+            'out_lufs': None,
+            'out_peak_dbfs': None,
+            'delta_lufs': None,
+            'audio_streams': 0,
+            'over_peak_warning': False,
+        }
     streams = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'a', '-show_entries', 'stream=index',
                               '-of', 'csv=p=0', out], capture_output=True, text=True).stdout.split()
-    if len(streams) < 2:
+    return {
+        'ok': True,
+        'error': None,
+        'ref_lufs': round(a[0], 2),
+        'ref_peak_dbfs': round(a[1], 2),
+        'out_lufs': round(b[0], 2),
+        'out_peak_dbfs': round(b[1], 2),
+        'delta_lufs': round(b[0] - a[0], 2),
+        'audio_streams': len(streams),
+        'over_peak_warning': a[1] > 0,
+    }
+
+
+def loudness(ref, out):
+    """只报数字；成片没有独立原声轨时不下 6–12 dB 判定。"""
+    m = loudness_metrics(ref, out)
+    if not m['ok']:
+        print(f"FAIL_LOUDNESS {m['error']}")
+        return False
+    print(f"参考 I={m['ref_lufs']:.1f} LUFS  Peak={m['ref_peak_dbfs']:.1f} dBFS")
+    print(f"成片 I={m['out_lufs']:.1f} LUFS  Peak={m['out_peak_dbfs']:.1f} dBFS  ΔI={m['delta_lufs']:+.1f} LU")
+    if m['audio_streams'] < 2:
         print('INFO 成片只有 1 条音轨，无法分离原声与音乐；只报数字')
-    if a[1] > 0:
-        print(f'WARN_LOUDNESS 参考片峰值 {a[1]:+.1f} dBFS 超过 0 dBFS，需换音源或限幅')
+    if m['over_peak_warning']:
+        print(f"WARN_LOUDNESS 参考片峰值 {m['ref_peak_dbfs']:+.1f} dBFS 超过 0 dBFS，需换音源或限幅")
     print('PASS_LOUDNESS 已测量')
     return True
+
+
+def summary(ref, new, events_path=None, min_ssim=0.9, require_ssim=False):
+    """汇总参考复刻的关键可机读指标：帧数/帧率对齐、SSIM、响度与事件镜头覆盖。"""
+    ssim_res = ssim_metrics(ref, new, min_ssim=min_ssim)
+    loud_res = loudness_metrics(ref, new)
+    shot_info = None
+    if events_path:
+        try:
+            with open(events_path, encoding='utf-8') as f:
+                ev = json.load(f)
+            shots = ev.get('shots') or []
+            cuts = [s['start'] for s in shots[1:] if isinstance(s, dict) and 'start' in s]
+            shot_info = {
+                'events_frames': ev.get('frames'),
+                'shot_count': len(shots),
+                'cut_frames': cuts,
+                'frames_match_events': ssim_res['frames_new'] == ev.get('frames'),
+            }
+        except (OSError, ValueError, TypeError) as exc:
+            shot_info = {'error': str(exc), 'frames_match_events': False}
+    timing_ok = bool(ssim_res['cfr_match'] and ssim_res['frames_ref'] == ssim_res['frames_new'])
+    events_ok = True if shot_info is None else bool(shot_info.get('frames_match_events'))
+    ok = timing_ok and loud_res['ok'] and events_ok and (ssim_res['ok'] if require_ssim else True)
+    return {
+        'ok': ok,
+        'timing_ok': timing_ok,
+        'ssim': ssim_res,
+        'loudness': loud_res,
+        'events': shot_info,
+    }
+
+
+def summary_cli(*args):
+    ap = argparse.ArgumentParser(description='输出参考复刻的结构化质量汇总')
+    ap.add_argument('ref')
+    ap.add_argument('new')
+    ap.add_argument('--events')
+    ap.add_argument('--min-ssim', type=float, default=0.9)
+    ap.add_argument('--require-ssim', action='store_true')
+    ap.add_argument('--json', action='store_true', dest='as_json')
+    o = ap.parse_args(args)
+    report = summary(o.ref, o.new, events_path=o.events, min_ssim=o.min_ssim, require_ssim=o.require_ssim)
+    if o.as_json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        status = 'PASS_SUMMARY' if report['ok'] else 'FAIL_SUMMARY'
+        print(f"{status} frames={report['ssim']['frames_new']}/{report['ssim']['frames_ref']} "
+              f"median_ssim={report['ssim']['median_ssim']} delta_lufs={report['loudness']['delta_lufs']}")
+    return report['ok']
 
 
 if __name__ == '__main__':
@@ -225,6 +375,8 @@ if __name__ == '__main__':
     if cmd == 'review':
         from reference_review import check
         sys.exit(0 if check(*a) else 1)
+    if cmd == 'summary':
+        sys.exit(0 if summary_cli(*a) else 1)
     if cmd in ('compare', 'energy'):  # 逐帧画像对比、逐镜能量曲线，见 effects.py
         sys.exit(subprocess.call([sys.executable, os.path.join(HERE, 'effects.py'), cmd, *a]))
     if cmd == 'strips':
