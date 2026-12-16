@@ -60,8 +60,9 @@ def frame_metrics(frames):
         gh, gw = g.shape[:2]
         if gh <= 0 or gw <= 0:
             raise ValueError(f'非法帧尺寸: {g.shape}')
-        h = max(1, round(gh * W / gw))
-        g = cv2.resize(g, (W, h), interpolation=cv2.INTER_AREA)
+        if gw != W:
+            h = max(1, round(gh * W / gw))
+            g = cv2.resize(g, (W, h), interpolation=cv2.INTER_AREA)
         gf = g.astype(np.float32)
         sharp.append(float(cv2.Laplacian(gf, cv2.CV_32F).var()))
         motion.append(float(np.abs(gf - prev).mean()) if prev is not None else np.nan)
@@ -442,28 +443,62 @@ def extract_shot_effects(frames, shots=None, fps=30.0):
     }
 
 
-def read_gray(path, start=0, n=None):
-    if start < 0 or (n is not None and n <= 0):
-        raise ValueError('起始帧必须非负，帧数必须为正')
+def _probe_video_meta(path):
+    """单次 ffprobe 读取视频宽高与估算总帧数。"""
     info = json.loads(subprocess.check_output([
         'ffprobe', '-v', 'error', '-select_streams', 'v:0',
-        '-show_entries', 'stream=width,height', '-of', 'json', str(path)]))
-    w, h = info['streams'][0]['width'], info['streams'][0]['height']
+        '-show_entries', 'stream=width,height,nb_frames,duration,r_frame_rate:format=duration',
+        '-of', 'json', str(path)]))
+    stream = info['streams'][0]
+    w, h = int(stream['width']), int(stream['height'])
+    est_frames = 0
+    raw_nb = stream.get('nb_frames')
+    if raw_nb is not None and str(raw_nb).strip().isdigit():
+        est_frames = int(raw_nb)
+    else:
+        dur_raw = stream.get('duration') or info.get('format', {}).get('duration')
+        fps_raw = stream.get('r_frame_rate', '')
+        try:
+            dur_val = float(dur_raw)
+            if '/' in str(fps_raw):
+                num, den = str(fps_raw).split('/', 1)
+                fps_val = float(num) / float(den)
+            else:
+                fps_val = float(fps_raw)
+            if math.isfinite(dur_val) and dur_val > 0 and math.isfinite(fps_val) and fps_val > 0:
+                est_frames = max(1, int(round(dur_val * fps_val)))
+        except (TypeError, ValueError, ZeroDivisionError):
+            est_frames = 0
+    return {'width': w, 'height': h, 'est_frames': est_frames}
+
+
+def _read_gray_with_meta(path, start=0, n=None, width=None, meta=None):
+    if start < 0 or (n is not None and n <= 0):
+        raise ValueError('起始帧必须非负，帧数必须为正')
+    if meta is None:
+        meta = _probe_video_meta(path)
+    w, h = meta['width'], meta['height']
     vf = f'trim=start_frame={start}' + (f':end_frame={start + n}' if n is not None else '')
+    out_w, out_h = w, h
+    if width is not None and int(width) > 0 and int(width) != w:
+        out_w = int(width)
+        out_h = max(1, round(h * out_w / w))
+        vf += f',scale={out_w}:{out_h}:flags=area'
     cmd = ['ffmpeg', '-v', 'error', '-i', str(path), '-map', '0:v:0',
            '-vf', vf, '-fps_mode', 'passthrough', '-pix_fmt', 'gray', '-f', 'rawvideo', '-']
     # 临时错误流避免管道被日志填满；提前关闭迭代器也会回收解码进程。
     with tempfile.TemporaryFile() as errors:
         p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errors)
         assert p.stdout is not None
+        frame_bytes = out_w * out_h
         try:
             while True:
-                raw = p.stdout.read(w * h)
+                raw = p.stdout.read(frame_bytes)
                 if not raw:
                     break
-                if len(raw) != w * h:
+                if len(raw) != frame_bytes:
                     raise RuntimeError(f'{path}: 解码得到不完整帧')
-                yield np.frombuffer(raw, np.uint8).reshape(h, w)
+                yield np.frombuffer(raw, np.uint8).reshape(out_h, out_w)
             if p.wait():
                 errors.seek(0)
                 raise RuntimeError(errors.read().decode('utf-8', errors='replace'))
@@ -472,6 +507,62 @@ def read_gray(path, start=0, n=None):
             if p.poll() is None:
                 p.terminate()
             p.wait()
+
+
+def read_gray(path, start=0, n=None, width=None):
+    return _read_gray_with_meta(path, start=start, n=n, width=width)
+
+
+def profile_and_detail(path, start=0, n=None, m=12):
+    """单次解码同时计算 480 宽逐帧画像 (sharp, motion, extent) 与 m 帧 1080 高清晰度中位数。"""
+    import cv2
+    if m <= 0:
+        raise ValueError(f'清晰度抽样参数必须为正: m={m!r}')
+    meta = _probe_video_meta(path)
+    if n is not None:
+        est_k = int(n)
+    elif meta['est_frames'] > start:
+        est_k = meta['est_frames'] - int(start)
+    else:
+        est_k = 0
+    wanted = set(np.linspace(0, est_k - 1, min(m, est_k)).astype(int)) if est_k > 0 else None
+
+    sharp, motion, extent = [], [], []
+    detail_vals = []
+    prev = None
+    for i, g in enumerate(_read_gray_with_meta(path, start=start, n=n, meta=meta)):
+        if wanted is not None:
+            if i in wanted:
+                w_out = max(1, round(g.shape[1] * 1080 / max(g.shape[0], 1)))
+                g1080 = cv2.resize(g, (w_out, 1080), interpolation=cv2.INTER_AREA)
+                detail_vals.append(float(cv2.Laplacian(g1080.astype(np.float32), cv2.CV_32F).var()))
+        elif len(detail_vals) < m:
+            w_out = max(1, round(g.shape[1] * 1080 / max(g.shape[0], 1)))
+            g1080 = cv2.resize(g, (w_out, 1080), interpolation=cv2.INTER_AREA)
+            detail_vals.append(float(cv2.Laplacian(g1080.astype(np.float32), cv2.CV_32F).var()))
+
+        gh, gw = g.shape[:2]
+        if gh <= 0 or gw <= 0:
+            raise ValueError(f'非法帧尺寸: {g.shape}')
+        if gw != W:
+            h = max(1, round(gh * W / gw))
+            gs = cv2.resize(g, (W, h), interpolation=cv2.INTER_AREA)
+        else:
+            gs = g
+        gf = gs.astype(np.float32)
+        sharp.append(float(cv2.Laplacian(gf, cv2.CV_32F).var()))
+        motion.append(float(np.abs(gf - prev).mean()) if prev is not None else np.nan)
+        ys, xs = np.where(gs > 30)
+        extent.append(float(((xs.max() - xs.min() + 1) * (ys.max() - ys.min() + 1)) / gs.size) if len(xs) else 0.0)
+        prev = gf
+
+    detail_med = float(np.median(detail_vals)) if detail_vals else float('nan')
+    return (
+        np.array(sharp, dtype=np.float64),
+        np.array(motion, dtype=np.float64),
+        np.array(extent, dtype=np.float64),
+        detail_med,
+    )
 
 
 def detail(path, start, k, m=12):
@@ -509,12 +600,14 @@ def cmd_energy(events, ref, out, svg, ref_start=0):
 
     def per_shot(path, start):
         L, M, prev = [], [], None
-        for g in read_gray(path, int(start), end):
-            h = max(1, round(g.shape[0] * W / max(g.shape[1], 1)))
-            g = cv2.resize(g, (W, h), interpolation=cv2.INTER_AREA).astype(np.float32)
-            L.append(g.mean())
-            M.append(np.abs(g - prev).mean() if prev is not None else 0.0)
-            prev = g
+        for g in read_gray(path, int(start), end, width=W):
+            if g.shape[1] != W:
+                h = max(1, round(g.shape[0] * W / max(g.shape[1], 1)))
+                g = cv2.resize(g, (W, h), interpolation=cv2.INTER_AREA)
+            gf = g.astype(np.float32)
+            L.append(gf.mean())
+            M.append(np.abs(gf - prev).mean() if prev is not None else 0.0)
+            prev = gf
         if len(L) < end:
             raise SystemExit(f"{path} 只读到 {len(L)} 帧，事件表要 {end} 帧")
         L, M = np.array(L), np.array(M)
@@ -559,7 +652,7 @@ def cmd_energy(events, ref, out, svg, ref_start=0):
 
 
 def cmd_dips(video, start=0, n=None):
-    s, m, e = profile(read_gray(video, int(start), int(n) if n else None))
+    s, m, e = profile(read_gray(video, int(start), int(n) if n else None, width=W))
     if len(s) == 0:
         print('FAIL 未读取到任何帧')
         return False
@@ -573,8 +666,8 @@ def cmd_dips(video, start=0, n=None):
 
 def cmd_compare(ref, out, ref_start=0, n=None):
     n = int(n) if n is not None else None
-    rs, rm, re_ = profile(read_gray(ref, int(ref_start), n))
-    os_, om, oe = profile(read_gray(out, 0, n))
+    rs, rm, re_, dr = profile_and_detail(ref, int(ref_start), n)
+    os_, om, oe, do = profile_and_detail(out, 0, n)
     if not len(rs) or len(rs) != len(os_) or (n is not None and len(rs) != n):
         print(f'FAIL 区间不完整：要求 {n if n is not None else "参考剩余全片"} 帧，参考 {len(rs)}，复刻 {len(os_)}')
         return False
@@ -601,7 +694,6 @@ def cmd_compare(ref, out, ref_start=0, n=None):
     er, eo = np.median(re_[:k]), np.median(oe[:k])
     print(f"[内容范围] 外接框占比中位数 参考 {er:.2f}  复刻 {eo:.2f}", "FAIL 复刻缩水超过 10%（素材被裁切？）" if eo < 0.9 * er else "")
     ok &= eo >= 0.9 * er
-    dr, do = detail(ref, int(ref_start), k), detail(out, 0, k)
     print(f"[清晰度] 1080 高 Laplacian 方差中位数 参考 {dr:.0f}  复刻 {do:.0f}", "WARN 复刻不到参考的一半（素材放大或多次转码？）" if do < 0.5 * dr else "")
     print("PASS" if ok else "FAIL")
     return ok
