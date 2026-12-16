@@ -6,6 +6,7 @@
 音乐优先 --music（默认 offset 0），其次 music.song + song_offset，最后 events.ref 原声（默认 offset 0）；--offset 覆盖起点。
 支持双模渲染：复刻模式严格核验音画对齐；原创模式支持 audio.mode="none" 无音轨直接渲染。"""
 import argparse, atexit, json, math, os, re, shutil, subprocess, tempfile
+from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
 from pathlib import Path
 
@@ -1047,6 +1048,114 @@ def render_single_pass(
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+def _default_max_workers():
+    return min(4, os.cpu_count() or 1)
+
+
+def _run_bounded_parallel(tasks, worker_fn, max_workers=None):
+    """使用有界线程池并发执行独立任务，严格保持输入顺序并在任一异常时取消剩余任务。"""
+    if not tasks:
+        return []
+    workers = _default_max_workers() if max_workers is None else int(max_workers)
+    if workers < 1:
+        raise ValueError(f'max_workers 必须为正整数：{max_workers!r}')
+    effective = min(workers, len(tasks))
+    if effective <= 1:
+        return [worker_fn(task) for task in tasks]
+    with ThreadPoolExecutor(max_workers=effective) as pool:
+        futures = [pool.submit(worker_fn, task) for task in tasks]
+        results = [None] * len(tasks)
+        try:
+            for idx, fut in enumerate(futures):
+                results[idx] = fut.result()
+        except BaseException:
+            for fut in futures:
+                fut.cancel()
+            raise
+        return results
+
+
+def _render_shots_multi_stage(
+    shots,
+    in_trans,
+    W,
+    H,
+    fr,
+    fps,
+    tmp,
+    reframe_cfg=None,
+    sharpen_enabled=False,
+    max_workers=None,
+):
+    """并发渲染多阶段管线中的各独立镜头无损中间件并核验精确帧数，返回严格按镜头顺序排列的路径列表。"""
+    def _render_one(item):
+        i, s = item
+        n = s['end'] - s['start']
+        d_next = in_trans[i + 1][1] if i + 1 < len(shots) else 0
+        want_n = n + d_next
+        p = os.path.join(tmp, f"{s['id']:03d}.mkv")
+        src = s['material']
+        is_img = os.path.splitext(src)[1].lower() in ('.jpg', '.jpeg', '.png', '.webp')
+        eff_src, eff_mat_in, _did_reframe = _maybe_smart_reframe_shot(
+            src, s, W, H, fr, fps, want_n, is_img, tmp, reframe_cfg
+        )
+        inp = ['-loop', '1', '-framerate', fr, '-i', eff_src] if is_img else ['-ss', str(eff_mat_in), '-i', eff_src]
+        vf = build_shot_vf(s, W, H, fr, n_frames=n, d_next=d_next, is_img=is_img, sharpen=sharpen_enabled)
+
+        vf_cfg = s.get('viewfinder')
+        if vf_cfg:
+            import cv2
+            try:
+                from scripts.viewfinder_fx import generate_viewfinder_overlay
+            except ImportError:
+                from viewfinder_fx import generate_viewfinder_overlay
+            rec_red = vf_cfg.get('rec_red', True) if isinstance(vf_cfg, dict) else True
+            vf_opacity = float(vf_cfg.get('opacity', 1.0)) if isinstance(vf_cfg, dict) else 1.0
+            overlay_img = generate_viewfinder_overlay(W, H, rec_red=bool(rec_red), opacity=vf_opacity)
+            ov_path = os.path.join(tmp, f"vf_{s['id']:03d}.png")
+            cv2.imwrite(ov_path, overlay_img)
+            # 在同一次无损编码内叠加 HUD，避免额外重编码损失画质
+            cmd = [
+                'ffmpeg', '-v', 'error', '-y', *inp,
+                '-loop', '1', '-framerate', fr, '-i', ov_path,
+                '-filter_complex', f'[0:v]{vf}[base];[base][1:v]overlay=0:0:shortest=1[out]',
+                '-map', '[out]', '-frames:v', str(want_n), '-an',
+                '-c:v', 'ffv1', '-pix_fmt', 'yuv420p', p,
+            ]
+        else:
+            # 无损中间件，避免逐镜重编码把 SSIM 拉低
+            cmd = [
+                'ffmpeg', '-v', 'error', '-y', *inp, '-vf', vf, '-frames:v', str(want_n), '-an',
+                '-c:v', 'ffv1', '-pix_fmt', 'yuv420p', p,
+            ]
+        subprocess.run(cmd, check=True)
+        got = int(subprocess.check_output(['ffprobe', '-v', 'error', '-count_frames', '-select_streams', 'v:0',
+                                           '-show_entries', 'stream=nb_read_frames', '-of', 'csv=p=0', p]))
+        if got != want_n:
+            raise SystemExit(f"第 {s['id']} 镜素材不够长：要 {n} 帧，只有 {got - d_next} 帧（{src}）")
+        return p
+
+    return _run_bounded_parallel(list(enumerate(shots)), _render_one, max_workers=max_workers)
+
+
+def _render_chains_multi_stage(chains, raw_parts, shots, in_trans, fr, tmp, max_workers=None):
+    """并发合成彼此独立的连续转场段，严格保持段序。"""
+    def _render_chain(item):
+        ci, ch = item
+        if len(ch) == 1:
+            return raw_parts[ch[0]]
+        cp = os.path.join(tmp, f'chain_{ci:03d}.mkv')
+        inps = []
+        for idx in ch:
+            inps += ['-i', raw_parts[idx]]
+        fc_str, cur = build_xfade_filter_complex(ch, shots, in_trans, fr)
+        subprocess.run(['ffmpeg', '-v', 'error', '-y', *inps, '-filter_complex', fc_str,
+                        '-map', cur, '-an', '-c:v', 'ffv1', '-pix_fmt', 'yuv420p', cp], check=True)
+        return cp
+
+    return _run_bounded_parallel(list(enumerate(chains)), _render_chain, max_workers=max_workers)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('events'); ap.add_argument('out')
@@ -1060,11 +1169,15 @@ def main():
     ap.add_argument('--overlays', '--overlay-track', dest='overlays', help='字幕/花字覆盖轨路径（.srt / .ass / .json）')
     ap.add_argument('--render-mode', choices=('single-pass', 'multi-stage', 'auto'), default='auto',
                     help='渲染管线模式：single-pass 单代滤镜图 / multi-stage 多阶段无损中间件 / auto 自动选择（默认 auto）')
+    ap.add_argument('--workers', type=int, default=_default_max_workers(),
+                    help='multi-stage 模式并发渲染工作线程数（默认 min(4, cpu_count)）')
     ap.add_argument('--sharpen', action='store_true', default=False,
                     help='缩放后叠加轻度锐化 unsharp=3:3:0.35:3:3:0.0（默认关闭以保持像素恒等）')
     ap.add_argument('--review-report', help='渲染完成后生成并排视觉审片 HTML 报告路径')
     ap.add_argument('--contact-sheet', help='渲染完成后生成并排视觉审片 PNG 联系表路径')
     o = ap.parse_args()
+    if o.workers < 1:
+        raise ValueError(f'--workers 必须为正整数：{o.workers!r}')
     with open(o.events, encoding='utf-8') as f:
         ev = json.load(f)
     validate_timeline(ev)
@@ -1174,52 +1287,18 @@ def main():
             tmp=tmp,
         )
     else:
-        raw_parts = []
-        for i, s in enumerate(shots):
-            n = s['end'] - s['start']
-            d_next = in_trans[i + 1][1] if i + 1 < len(shots) else 0
-            want_n = n + d_next
-            p = os.path.join(tmp, f"{s['id']:03d}.mkv")
-            src = s['material']
-            is_img = os.path.splitext(src)[1].lower() in ('.jpg', '.jpeg', '.png', '.webp')
-            eff_src, eff_mat_in, _did_reframe = _maybe_smart_reframe_shot(
-                src, s, W, H, fr, fps, want_n, is_img, tmp, reframe_cfg
-            )
-            inp = ['-loop', '1', '-framerate', fr, '-i', eff_src] if is_img else ['-ss', str(eff_mat_in), '-i', eff_src]
-            vf = build_shot_vf(s, W, H, fr, n_frames=n, d_next=d_next, is_img=is_img, sharpen=sharpen_enabled)
-
-            vf_cfg = s.get('viewfinder')
-            if vf_cfg:
-                import cv2
-                try:
-                    from scripts.viewfinder_fx import generate_viewfinder_overlay
-                except ImportError:
-                    from viewfinder_fx import generate_viewfinder_overlay
-                rec_red = vf_cfg.get('rec_red', True) if isinstance(vf_cfg, dict) else True
-                vf_opacity = float(vf_cfg.get('opacity', 1.0)) if isinstance(vf_cfg, dict) else 1.0
-                overlay_img = generate_viewfinder_overlay(W, H, rec_red=bool(rec_red), opacity=vf_opacity)
-                ov_path = os.path.join(tmp, f"vf_{s['id']:03d}.png")
-                cv2.imwrite(ov_path, overlay_img)
-                # 在同一次无损编码内叠加 HUD，避免额外重编码损失画质
-                cmd = [
-                    'ffmpeg', '-v', 'error', '-y', *inp,
-                    '-loop', '1', '-framerate', fr, '-i', ov_path,
-                    '-filter_complex', f'[0:v]{vf}[base];[base][1:v]overlay=0:0:shortest=1[out]',
-                    '-map', '[out]', '-frames:v', str(want_n), '-an',
-                    '-c:v', 'ffv1', '-pix_fmt', 'yuv420p', p,
-                ]
-            else:
-                # 无损中间件，避免逐镜重编码把 SSIM 拉低
-                cmd = [
-                    'ffmpeg', '-v', 'error', '-y', *inp, '-vf', vf, '-frames:v', str(want_n), '-an',
-                    '-c:v', 'ffv1', '-pix_fmt', 'yuv420p', p,
-                ]
-            subprocess.run(cmd, check=True)
-            got = int(subprocess.check_output(['ffprobe', '-v', 'error', '-count_frames', '-select_streams', 'v:0',
-                                               '-show_entries', 'stream=nb_read_frames', '-of', 'csv=p=0', p]))
-            if got != want_n:
-                raise SystemExit(f"第 {s['id']} 镜素材不够长：要 {n} 帧，只有 {got - d_next} 帧（{src}）")
-            raw_parts.append(p)
+        raw_parts = _render_shots_multi_stage(
+            shots,
+            in_trans,
+            W,
+            H,
+            fr,
+            fps,
+            tmp,
+            reframe_cfg=reframe_cfg,
+            sharpen_enabled=sharpen_enabled,
+            max_workers=o.workers,
+        )
 
         # 按硬切（in_trans[i].frames == 0）拆成连续段，段内有转场时用 xfade 合成段文件
         chains = [[0]]
@@ -1229,19 +1308,15 @@ def main():
             else:
                 chains.append([i])
 
-        parts = []
-        for ci, ch in enumerate(chains):
-            if len(ch) == 1:
-                parts.append(raw_parts[ch[0]])
-                continue
-            cp = os.path.join(tmp, f'chain_{ci:03d}.mkv')
-            inps = []
-            for idx in ch:
-                inps += ['-i', raw_parts[idx]]
-            fc_str, cur = build_xfade_filter_complex(ch, shots, in_trans, fr)
-            subprocess.run(['ffmpeg', '-v', 'error', '-y', *inps, '-filter_complex', fc_str,
-                            '-map', cur, '-an', '-c:v', 'ffv1', '-pix_fmt', 'yuv420p', cp], check=True)
-            parts.append(cp)
+        parts = _render_chains_multi_stage(
+            chains,
+            raw_parts,
+            shots,
+            in_trans,
+            fr,
+            tmp,
+            max_workers=o.workers,
+        )
 
         lst = os.path.join(tmp, 'list.txt')
         with open(lst, 'w', encoding='utf-8') as f:

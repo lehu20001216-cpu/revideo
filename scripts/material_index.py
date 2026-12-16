@@ -1,5 +1,6 @@
 """material_index.py - 素材批量发现、ffprobe/ffmpeg解帧与真实视听特征抽取 (M1)"""
 
+import copy
 import hashlib
 import json
 import os
@@ -54,11 +55,11 @@ def compute_aspect_ratio(width: Optional[int], height: Optional[int]) -> Optiona
 
 
 def compute_source_fingerprint(path: str) -> str:
-    """计算素材文件的快速指纹（文件大小 + mtime + 首尾64KB内容），检测素材是否被替换或篡改。"""
+    """计算素材文件的快速指纹（文件大小 + mtime_ns + 首尾64KB内容），检测素材是否被替换或篡改。"""
     try:
         stat = os.stat(path)
         h = hashlib.sha256()
-        h.update(f"{stat.st_size}_{stat.st_mtime}".encode("utf-8"))
+        h.update(f"{stat.st_size}_{stat.st_mtime_ns}".encode("utf-8"))
         with open(path, "rb") as f:
             head = f.read(65536)
             h.update(head)
@@ -233,18 +234,78 @@ def _save_index_atomic(doc: Dict[str, Any], index_path: str) -> None:
     os.replace(tmp_p, out_p)
 
 
+_DEFAULT_INDEX_PARAMS = {"sample_fps": 8, "target_w": 160, "target_h": 90}
+
+
+def _prior_matches_index_params(prior: Dict[str, Any], params: Dict[str, int]) -> bool:
+    prior_params = prior.get("index_params")
+    if isinstance(prior_params, dict):
+        return (
+            prior_params.get("sample_fps") == params["sample_fps"]
+            and prior_params.get("target_w") == params["target_w"]
+            and prior_params.get("target_h") == params["target_h"]
+        )
+    # 兼容不含 index_params 的历史缓存条目：仅在使用默认采样参数时直接复用
+    return params == _DEFAULT_INDEX_PARAMS
+
+
+def _apply_semantic_annotations(asset_entry: Dict[str, Any], semantic_annotations: Optional[Dict[str, Any]]) -> None:
+    if isinstance(semantic_annotations, dict):
+        if isinstance(semantic_annotations.get("features"), dict):
+            for k, v in semantic_annotations["features"].items():
+                if v is not None:
+                    asset_entry["features"][k] = v
+        if isinstance(semantic_annotations.get("semantic_segments"), list):
+            asset_entry["semantic_segments"] = list(semantic_annotations["semantic_segments"])
+        if "semantic_scope" in semantic_annotations:
+            asset_entry["semantic_scope"] = semantic_annotations["semantic_scope"]
+        if "semantic_verified" in semantic_annotations:
+            asset_entry["semantic_verified"] = bool(semantic_annotations["semantic_verified"])
+
+
 def index_single_asset(
     path: str,
     source_origin: str = "local",
     sourcing_meta: Optional[Dict[str, Any]] = None,
     semantic_annotations: Optional[Dict[str, Any]] = None,
     prior: Optional[Dict[str, Any]] = None,
+    force: bool = False,
+    sample_fps: int = 8,
+    target_w: int = 160,
+    target_h: int = 90,
 ) -> Dict[str, Any]:
-    """探测、采样并构建单个素材的标准化索引条目，支持来源 provenance 与语义标注。"""
-    info = probe_asset(path)
-    frames = sample_asset(path) if info.get("valid") else []
-    feats = extract_features(frames)
+    """探测、采样并构建单个素材的标准化索引条目，支持来源 provenance 与语义标注。
+    先计算快速 source_fingerprint：若文件未变且采样参数一致，直接复用 prior 缓存跳过 ffprobe 与解帧。
+    """
+    current_params = {"sample_fps": sample_fps, "target_w": target_w, "target_h": target_h}
     sf = compute_source_fingerprint(path)
+
+    if (
+        not force
+        and sf
+        and isinstance(prior, dict)
+        and prior.get("source_fingerprint") == sf
+        and prior.get("valid") is True
+        and isinstance(prior.get("sampled_frames"), list)
+        and isinstance(prior.get("features"), dict)
+        and "duration_seconds" in prior
+        and _prior_matches_index_params(prior, current_params)
+    ):
+        asset_entry = copy.deepcopy(prior)
+        asset_entry["asset_id"] = hashlib.md5(path.encode("utf-8")).hexdigest()[:12]
+        asset_entry["path"] = path
+        asset_entry["source_fingerprint"] = sf
+        asset_entry["index_params"] = dict(current_params)
+        if source_origin != "local":
+            asset_entry["source_origin"] = source_origin
+        if sourcing_meta:
+            asset_entry["sourcing"] = dict(sourcing_meta)
+        _apply_semantic_annotations(asset_entry, semantic_annotations)
+        return asset_entry
+
+    info = probe_asset(path)
+    frames = sample_asset(path, sample_fps=sample_fps, target_w=target_w, target_h=target_h) if info.get("valid") else []
+    feats = extract_features(frames)
     width = info.get("width")
     height = info.get("height")
     aspect_ratio = compute_aspect_ratio(width, height)
@@ -264,6 +325,7 @@ def index_single_asset(
         "fps_str": info.get("fps_str", "unknown"),
         "codec": info.get("codec", "unknown"),
         "sampled_frames": frames,
+        "index_params": dict(current_params),
         "semantic_segments": [],
         "semantic_scope": "unknown",
         "semantic_verified": False,
@@ -301,17 +363,7 @@ def index_single_asset(
                 if field in prior_feats:
                     asset_entry["features"][field] = prior_feats[field]
 
-    if isinstance(semantic_annotations, dict):
-        if isinstance(semantic_annotations.get("features"), dict):
-            for k, v in semantic_annotations["features"].items():
-                if v is not None:
-                    asset_entry["features"][k] = v
-        if isinstance(semantic_annotations.get("semantic_segments"), list):
-            asset_entry["semantic_segments"] = list(semantic_annotations["semantic_segments"])
-        if "semantic_scope" in semantic_annotations:
-            asset_entry["semantic_scope"] = semantic_annotations["semantic_scope"]
-        if "semantic_verified" in semantic_annotations:
-            asset_entry["semantic_verified"] = bool(semantic_annotations["semantic_verified"])
+    _apply_semantic_annotations(asset_entry, semantic_annotations)
 
     return asset_entry
 
@@ -344,6 +396,10 @@ def build_index(
     events: Optional[Dict[str, Any]] = None,
     auto_tag: bool = False,
     annotator: Optional[Any] = None,
+    force: bool = False,
+    sample_fps: int = 8,
+    target_w: int = 160,
+    target_h: int = 90,
 ) -> Dict[str, Any]:
     """构建素材库全局特征索引并持久化，记录 source_fingerprint 防篡改。
     当 auto_tag=True 时，调用 visual_tagger.enrich_material_index 自动补充 visual_tags、framing、motion_level 与 color_mood。
@@ -369,7 +425,14 @@ def build_index(
             if p in seen_paths:
                 continue
             seen_paths.add(p)
-            asset_entry = index_single_asset(p, prior=previous_assets.get(p))
+            asset_entry = index_single_asset(
+                p,
+                prior=previous_assets.get(p),
+                force=force,
+                sample_fps=sample_fps,
+                target_w=target_w,
+                target_h=target_h,
+            )
             assets.append(asset_entry)
 
     doc = {

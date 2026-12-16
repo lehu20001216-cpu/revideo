@@ -148,62 +148,106 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 """
 
 
+def _esc(value) -> str:
+    return html.escape(str(value), quote=True)
+
+
+def _safe_float(value, default: float = 0.0) -> float:
+    try:
+        v = float(value)
+        return v if v == v else default
+    except (TypeError, ValueError):
+        return default
+
+
 def generate_storyboard_html(events_path, out_html_path):
     events_path = Path(events_path).resolve()
-    ev = json.load(open(events_path, encoding='utf-8'))
+    with open(events_path, encoding='utf-8') as f:
+        ev = json.load(f)
 
     shots = ev.get('shots', [])
+    if not isinstance(shots, list):
+        shots = []
     fps = ev.get('fps', 30.0)
+    fps_num = _safe_float(fps, 0.0)
     frames = ev.get('frames', 0)
-    dur = round(frames / fps, 2) if fps > 0 else 0
+    if fps_num > 0:
+        try:
+            dur = round(float(frames) / fps_num, 2)
+        except (TypeError, ValueError):
+            dur = 0
+    else:
+        dur = 0
 
     cards_html = []
     for s in shots:
+        if not isinstance(s, dict):
+            continue
         sid = s.get('id', 0)
         start_f = s.get('start', 0)
         end_f = s.get('end', 0)
-        dur_s = round((end_f - start_f) / fps, 2)
+        if fps_num > 0:
+            try:
+                dur_s = round((float(end_f) - float(start_f)) / fps_num, 2)
+            except (TypeError, ValueError):
+                dur_s = 0
+        else:
+            dur_s = 0
 
         mat = s.get('material')  # analyze.py 新生成的事件表里为 null
-        mat_in = s.get('material_in') or 0.0
-        mat_display = f"{Path(mat).name} @ {mat_in:.2f}s" if mat else '未选定'
+        mat_in = s.get('material_in')
+        mat_in = 0.0 if mat_in is None else mat_in
+        try:
+            mat_in_str = f"{float(mat_in):.2f}s"
+        except (TypeError, ValueError):
+            mat_in_str = f"{mat_in}s"
+        mat_display = f"{Path(str(mat)).name} @ {mat_in_str}" if mat else '未选定'
 
         framing = s.get('framing') or (s.get('review', {}).get('framing') if isinstance(s.get('review'), dict) else '未指定')
         motion = s.get('motion_dir') or (s.get('review', {}).get('motion_dir') if isinstance(s.get('review'), dict) else '未指定')
 
         candidates = s.get('candidates', [])
+        if not isinstance(candidates, list):
+            candidates = []
         cand_rows = []
         for i, c in enumerate(candidates):
+            if not isinstance(c, dict):
+                continue
             # 兼容 smart_compose 输出（path/in_sec）与旧字段（file/in）
-            c_name = Path(c.get('path') or c.get('file') or '').name
-            c_in = c.get('in_sec', c.get('in')) or 0.0
+            c_name = Path(str(c.get('path') or c.get('file') or '')).name
+            c_in = c.get('in_sec', c.get('in'))
+            c_in = 0.0 if c_in is None else c_in
+            try:
+                c_in_str = f"{float(c_in):.1f}s"
+            except (TypeError, ValueError):
+                c_in_str = f"{c_in}s"
             sc = c.get('score', 0)
             c_motion = c.get('motion', '-')
             c_framing = c.get('framing', '-')
             cand_rows.append(f"""
               <div class="candidate-row">
-                <span>#{i+1} {html.escape(c_name)} ({c_in:.1f}s | {html.escape(str(c_framing))} | {html.escape(str(c_motion))})</span>
-                <span class="score-badge">{html.escape(str(sc))}分</span>
+                <span>#{i+1} {_esc(c_name)} ({_esc(c_in_str)} | {_esc(c_framing)} | {_esc(c_motion)})</span>
+                <span class="score-badge">{_esc(sc)}分</span>
               </div>
             """)
 
         cand_section = f"""
-          <div class="candidates-title">智能推荐候选 (Top {len(candidates)}):</div>
+          <div class="candidates-title">智能推荐候选 (Top {len(cand_rows)}):</div>
           {''.join(cand_rows)}
         """ if cand_rows else ""
 
         card = f"""
         <div class="shot-card">
           <div class="shot-head">
-            <span>镜头 #{html.escape(str(sid))}</span>
-            <span class="badge">{html.escape(str(start_f))}-{html.escape(str(end_f))} 帧 ({dur_s}s)</span>
+            <span>镜头 #{_esc(sid)}</span>
+            <span class="badge">{_esc(start_f)}-{_esc(end_f)} 帧 ({_esc(dur_s)}s)</span>
           </div>
           <div class="attr-list">
-            <span class="attr-item">景别: {html.escape(str(framing))}</span>
-            <span class="attr-item">动向: {html.escape(str(motion))}</span>
+            <span class="attr-item">景别: {_esc(framing)}</span>
+            <span class="attr-item">动向: {_esc(motion)}</span>
           </div>
           <div class="main-material">
-            <strong>当前装配：</strong> {html.escape(mat_display)}
+            <strong>当前装配：</strong> {_esc(mat_display)}
           </div>
           {cand_section}
         </div>
@@ -211,10 +255,10 @@ def generate_storyboard_html(events_path, out_html_path):
         cards_html.append(card)
 
     rendered = (HTML_TEMPLATE
-                .replace('{{SHOTS_COUNT}}', str(len(shots)))
-                .replace('{{FRAMES}}', str(frames))
-                .replace('{{DURATION}}', str(dur))
-                .replace('{{FPS}}', str(fps))
+                .replace('{{SHOTS_COUNT}}', _esc(len(shots)))
+                .replace('{{FRAMES}}', _esc(frames))
+                .replace('{{DURATION}}', _esc(dur))
+                .replace('{{FPS}}', _esc(fps))
                 .replace('{{CARDS_HTML}}', '\n'.join(cards_html)))
 
     out_p = Path(out_html_path).resolve()

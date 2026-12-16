@@ -19,17 +19,49 @@ except ImportError:
 W, H = 480, 270
 
 
+def grab_frames(video, frames):
+    """在单次 FFmpeg 解码中按升序批量抽取指定帧集合，返回 {frame_idx: image}。"""
+    sorted_frames = sorted({int(f) for f in frames if f is not None and int(f) >= 0})
+    if not sorted_frames:
+        return {}
+    expr = '+'.join(f'eq(n\\,{f})' for f in sorted_frames)
+    pix_fmt = 'rgb24' if Image is not None else 'bgr24'
+    cmd = [
+        'ffmpeg', '-v', 'error', '-i', str(video),
+        '-vf', f"select='{expr}',scale={W}:{H}",
+        '-fps_mode', 'vfr',
+        '-frames:v', str(len(sorted_frames)),
+        '-pix_fmt', pix_fmt,
+        '-f', 'rawvideo', '-',
+    ]
+    frame_bytes = W * H * 3
+    results = {}
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    assert p.stdout is not None
+    try:
+        for frame_idx in sorted_frames:
+            chunk = p.stdout.read(frame_bytes)
+            if len(chunk) != frame_bytes:
+                break
+            if Image is not None:
+                results[frame_idx] = Image.frombytes('RGB', (W, H), chunk)
+            else:
+                results[frame_idx] = np.frombuffer(chunk, dtype=np.uint8).reshape((H, W, 3)).copy()
+        p.wait()
+    finally:
+        p.stdout.close()
+        if p.poll() is None:
+            p.terminate()
+            p.wait()
+    if p.returncode != 0:
+        return {}
+    return results
+
+
 def grab(video, frame):
-    p = subprocess.run(['ffmpeg', '-v', 'error', '-i', str(video), '-vf',
-                        f"select='eq(n\\,{frame})',scale={W}:{H}", '-frames:v', '1',
-                        '-f', 'image2pipe', '-vcodec', 'png', '-'], capture_output=True)
-    if p.returncode or not p.stdout:
+    if frame is None or int(frame) < 0:
         return None
-    if Image is not None:
-        return Image.open(io.BytesIO(p.stdout)).convert('RGB')
-    arr = np.frombuffer(p.stdout, dtype=np.uint8)
-    img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-    return img if img is not None else None
+    return grab_frames(video, [int(frame)]).get(int(frame))
 
 
 def _save_pair(pair, of, path):
@@ -54,9 +86,39 @@ def _save_pair(pair, of, path):
         raise RuntimeError(f'Failed to write anchor image: {path}')
 
 
+def _parse_positive_int(raw):
+    text = raw.decode('utf-8', errors='replace').strip() if isinstance(raw, (bytes, bytearray)) else str(raw).strip()
+    if not text:
+        return None
+    first_line = text.splitlines()[0].strip().rstrip(',')
+    if first_line.isdigit():
+        val = int(first_line)
+        return val if val > 0 else None
+    return None
+
+
 def count_frames(video):
-    out = subprocess.check_output(['ffprobe', '-v', 'error', '-count_frames', '-select_streams', 'v:0',
-                                   '-show_entries', 'stream=nb_read_frames', '-of', 'csv=p=0', str(video)])
+    # 1. 优先快速读取容器流元数据 nb_frames（O(1) 无需解码）
+    out = subprocess.check_output([
+        'ffprobe', '-v', 'error', '-select_streams', 'v:0',
+        '-show_entries', 'stream=nb_frames', '-of', 'csv=p=0', str(video),
+    ])
+    val = _parse_positive_int(out)
+    if val is not None:
+        return val
+    # 2. 次优：按包计数（无需全帧像素解码）
+    out = subprocess.check_output([
+        'ffprobe', '-v', 'error', '-count_packets', '-select_streams', 'v:0',
+        '-show_entries', 'stream=nb_read_packets', '-of', 'csv=p=0', str(video),
+    ])
+    val = _parse_positive_int(out)
+    if val is not None:
+        return val
+    # 3. 最终兜底：逐帧计数
+    out = subprocess.check_output([
+        'ffprobe', '-v', 'error', '-count_frames', '-select_streams', 'v:0',
+        '-show_entries', 'stream=nb_read_frames', '-of', 'csv=p=0', str(video),
+    ])
     return int(out)
 
 
@@ -76,6 +138,8 @@ def main():
         return False
     o.dir.mkdir(parents=True, exist_ok=True)
     rows, bad = [], 0
+    valid_anchors = []
+    ref_needed, out_needed = set(), set()
     for shot in doc['shots']:
         for i, anchor in enumerate(shot.get('anchors') or []):
             phase, rf, of = anchor.get('phase'), anchor.get('ref_frame'), anchor.get('out_frame')
@@ -87,19 +151,29 @@ def main():
                 print(f"FAIL_ANCHORS shot {shot['id']} {phase} 成片帧 {of} 超出范围")
                 bad += 1
                 continue
-            pair = []
-            for tag, video, frame in (('ref', o.ref, rf), ('out', o.out, of if of is not None else rf)):
-                image = grab(video, frame) if frame is not None else None
-                if image is None:
-                    print(f'FAIL_ANCHORS shot {shot["id"]} {phase} 抽帧失败：{tag} F{frame}')
-                    bad += 1
-                    break
-                pair.append((tag, frame, image))
-            else:
-                path = o.dir / f"shot_{shot['id']:03d}_anchor_{i + 1}.png"
-                _save_pair(pair, of, path)
-                rows.append({'shot': shot['id'], 'phase': phase, 'ref_frame': rf, 'out_frame': of,
-                             'diff': None if of is None else of - rf, 'image': str(path)})
+            out_target = of if of is not None else rf
+            valid_anchors.append((shot, i, phase, rf, of, out_target))
+            ref_needed.add(rf)
+            if 0 <= out_target < out_n:
+                out_needed.add(out_target)
+
+    ref_images = grab_frames(o.ref, ref_needed) if ref_needed else {}
+    out_images = grab_frames(o.out, out_needed) if out_needed else {}
+
+    for shot, i, phase, rf, of, out_target in valid_anchors:
+        pair = []
+        for tag, frame, images in (('ref', rf, ref_images), ('out', out_target, out_images)):
+            image = images.get(frame)
+            if image is None:
+                print(f'FAIL_ANCHORS shot {shot["id"]} {phase} 抽帧失败：{tag} F{frame}')
+                bad += 1
+                break
+            pair.append((tag, frame, image))
+        else:
+            path = o.dir / f"shot_{shot['id']:03d}_anchor_{i + 1}.png"
+            _save_pair(pair, of, path)
+            rows.append({'shot': shot['id'], 'phase': phase, 'ref_frame': rf, 'out_frame': of,
+                         'diff': None if of is None else of - rf, 'image': str(path)})
     (o.dir / 'anchors.json').write_text(json.dumps(rows, ensure_ascii=False, indent=1), encoding='utf-8')
     if not rows and not bad:
         print('FAIL_ANCHORS 没有 anchors；先人工填写参考帧与成片帧')

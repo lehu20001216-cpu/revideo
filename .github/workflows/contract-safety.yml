@@ -37,9 +37,11 @@ jobs:
             scripts/smart_reframe.py scripts/visual_review.py \
             scripts/extra_asset_providers.py scripts/image_motion.py \
             scripts/overlay_replicator.py scripts/semantic_retrieval.py \
+            scripts/storyboard.py scripts/effects.py scripts/anchors.py \
             tests/test_contract_safety_regression.py \
             tests/test_e2e_replication.py tests/benchmark_replication.py \
-            tests/test_pipeline_integration.py tests/test_production_hardening.py
+            tests/test_pipeline_integration.py tests/test_production_hardening.py \
+            tests/test_security_and_perf.py
       - name: Run contract safety tests
         run: python -m unittest discover -s tests -p test_contract_safety_regression.py -v
       - name: Run existing composition and contract tests
