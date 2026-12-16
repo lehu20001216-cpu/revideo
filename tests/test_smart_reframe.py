@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import cv2
 import numpy as np
@@ -63,6 +64,26 @@ def _write_synthetic_video(
             writer.write(fr)
     finally:
         writer.release()
+
+
+def _probe_audio_streams(path: str) -> list:
+    ffprobe_bin = shutil.which("ffprobe")
+    if not ffprobe_bin:
+        return []
+    proc = subprocess.run(
+        [
+            ffprobe_bin,
+            "-v", "error",
+            "-select_streams", "a",
+            "-show_entries", "stream=codec_type,codec_name",
+            "-of", "csv=p=0",
+            path,
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
 
 
 class TestAspectRatioAndGeometry(unittest.TestCase):
@@ -435,6 +456,102 @@ class TestEndToEndReframeAndCLI(unittest.TestCase):
         cap.release()
         self.assertTrue(ok)
         self.assertEqual(fr.shape[:2], (192, 108))
+
+    def test_reframe_video_preserves_audio_and_handles_video_only_gracefully(self):
+        ffmpeg_bin = shutil.which("ffmpeg")
+        ffprobe_bin = shutil.which("ffprobe")
+        if not ffmpeg_bin or not ffprobe_bin:
+            self.skipTest("ffmpeg and ffprobe are required for audio preservation test")
+
+        # Create a synthetic 16:9 video with a sine audio track
+        vid_with_audio = os.path.join(self.tmp_dir, "moving_16x9_with_audio.mp4")
+        subprocess.run(
+            [
+                ffmpeg_bin,
+                "-v", "error",
+                "-y",
+                "-i", self.vid_16x9,
+                "-f", "lavfi",
+                "-i", "sine=frequency=440:duration=2",
+                "-map", "0:v:0",
+                "-map", "1:a:0",
+                "-c:v", "copy",
+                "-c:a", "aac",
+                "-shortest",
+                vid_with_audio,
+            ],
+            check=True,
+        )
+        self.assertTrue(_probe_audio_streams(vid_with_audio))
+
+        # 1. Default opencv backend preserves audio stream when present
+        out_cv_audio = os.path.join(self.tmp_dir, "reframed_cv_with_audio.mp4")
+        plan_cv = reframe_video(
+            vid_with_audio,
+            out_cv_audio,
+            aspect="9:16",
+            target_size=(108, 192),
+            backend="opencv",
+            use_face_boost=False,
+        )
+        self.assertTrue(os.path.isfile(out_cv_audio))
+        self.assertTrue(plan_cv["audio_preserved"])
+        self.assertEqual(plan_cv["rendered_frames"], 30)
+        audio_streams_cv = _probe_audio_streams(out_cv_audio)
+        self.assertGreaterEqual(len(audio_streams_cv), 1)
+        self.assertTrue(any("audio" in s for s in audio_streams_cv))
+
+        cap = cv2.VideoCapture(out_cv_audio)
+        self.assertTrue(cap.isOpened())
+        ok, fr = cap.read()
+        cap.release()
+        self.assertTrue(ok)
+        self.assertEqual(fr.shape[:2], (192, 108))
+
+        # 2. Default opencv backend succeeds cleanly on video-only inputs without audio
+        out_cv_no_audio = os.path.join(self.tmp_dir, "reframed_cv_no_audio.mp4")
+        plan_no_audio = reframe_video(
+            self.vid_16x9,
+            out_cv_no_audio,
+            aspect="9:16",
+            target_size=(108, 192),
+            backend="opencv",
+            use_face_boost=False,
+        )
+        self.assertTrue(os.path.isfile(out_cv_no_audio))
+        self.assertFalse(plan_no_audio["audio_preserved"])
+        self.assertEqual(_probe_audio_streams(out_cv_no_audio), [])
+
+        # 3. Graceful fallback when ffmpeg is unavailable
+        out_cv_no_ffmpeg = os.path.join(self.tmp_dir, "reframed_cv_no_ffmpeg.mp4")
+        with mock.patch("scripts.smart_reframe.shutil.which", return_value=None):
+            plan_no_ff = reframe_video(
+                vid_with_audio,
+                out_cv_no_ffmpeg,
+                aspect="9:16",
+                target_size=(108, 192),
+                backend="opencv",
+                use_face_boost=False,
+            )
+        self.assertTrue(os.path.isfile(out_cv_no_ffmpeg))
+        self.assertFalse(plan_no_ff["audio_preserved"])
+        self.assertEqual(_probe_audio_streams(out_cv_no_ffmpeg), [])
+
+        # 4. FFmpeg backend also preserves audio stream when present
+        out_ff_audio = os.path.join(self.tmp_dir, "reframed_ff_with_audio.mp4")
+        plan_ff = reframe_video(
+            vid_with_audio,
+            out_ff_audio,
+            aspect="9:16",
+            target_size=(108, 192),
+            backend="ffmpeg",
+            use_face_boost=False,
+        )
+        self.assertTrue(os.path.isfile(out_ff_audio))
+        self.assertTrue(plan_ff["audio_preserved"])
+        audio_streams_ff = _probe_audio_streams(out_ff_audio)
+        self.assertGreaterEqual(len(audio_streams_ff), 1)
+        self.assertTrue(any("audio" in s for s in audio_streams_ff))
 
     def test_cli_execution_image_video_and_plan_io(self):
         # 1. Image CLI

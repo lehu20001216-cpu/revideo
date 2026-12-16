@@ -18,6 +18,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
@@ -1094,6 +1095,96 @@ def _render_video_opencv(
     return written
 
 
+def _has_audio_stream(media_path: Path) -> Optional[bool]:
+    """Return True/False if ffprobe detects an audio stream, or None if ffprobe is unavailable."""
+    ffprobe_bin = shutil.which("ffprobe")
+    if not ffprobe_bin:
+        return None
+    try:
+        proc = subprocess.run(
+            [
+                ffprobe_bin,
+                "-v", "error",
+                "-select_streams", "a:0",
+                "-show_entries", "stream=codec_type",
+                "-of", "csv=p=0",
+                str(media_path),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return None
+    if proc.returncode != 0:
+        return None
+    return bool(proc.stdout.strip())
+
+
+def _remux_audio_from_source(input_path: Path, video_path: Path) -> bool:
+    """Remux audio from ``input_path`` into ``video_path`` using ffmpeg with atomic replacement.
+
+    Returns ``True`` if an audio track was successfully remuxed into ``video_path``,
+    or ``False`` if the input has no audio stream, ``ffmpeg`` is unavailable, or
+    remuxing failed (leaving ``video_path`` intact as a graceful fallback).
+    """
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        return False
+
+    has_audio = _has_audio_stream(input_path)
+    if has_audio is False:
+        return False
+
+    suffix = video_path.suffix or ".mp4"
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(video_path.parent),
+        prefix=f".{video_path.stem}_remux_",
+        suffix=suffix,
+    )
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+
+    try:
+        base_cmd = [
+            ffmpeg_bin,
+            "-v", "error",
+            "-y",
+            "-i", str(video_path),
+            "-i", str(input_path),
+            "-map", "0:v:0",
+            "-map", "1:a:0",
+            "-c:v", "copy",
+        ]
+        # First try lossless stream copy; fall back to AAC re-encode if container/codec incompatible.
+        audio_arg_attempts = [
+            ["-c:a", "copy", "-shortest", str(tmp_path)],
+            ["-c:a", "aac", "-b:a", "192k", "-shortest", str(tmp_path)],
+        ]
+        for audio_args in audio_arg_attempts:
+            try:
+                proc = subprocess.run(
+                    base_cmd + audio_args,
+                    capture_output=True,
+                    check=False,
+                )
+            except OSError:
+                return False
+            if proc.returncode == 0 and tmp_path.is_file() and tmp_path.stat().st_size > 0:
+                os.replace(str(tmp_path), str(video_path))
+                return True
+            if has_audio is None:
+                # Without ffprobe, a failed first attempt may simply mean the input has no audio.
+                break
+        return False
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
 def _render_video_ffmpeg(
     input_path: Path,
     output_path: Path,
@@ -1106,20 +1197,26 @@ def _render_video_ffmpeg(
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     vf = plan.get("ffmpeg_filter") or build_ffmpeg_reframe_filter(plan)
-    cmd = [
+    base_cmd = [
         ffmpeg_bin,
         "-v", "error",
         "-y",
         "-i", str(input_path),
         "-vf", vf,
+        "-map", "0:v:0",
+        "-map", "0:a:0?",
         "-c:v", "libx264",
         "-preset", "veryfast",
         "-crf", "20",
         "-pix_fmt", "yuv420p",
-        "-c:a", "copy",
-        str(output_path),
     ]
-    subprocess.run(cmd, check=True)
+    try:
+        subprocess.run(base_cmd + ["-c:a", "copy", str(output_path)], check=True)
+    except subprocess.CalledProcessError:
+        if _has_audio_stream(input_path):
+            subprocess.run(base_cmd + ["-c:a", "aac", "-b:a", "192k", str(output_path)], check=True)
+        else:
+            raise
 
 
 def reframe_video(
@@ -1169,8 +1266,10 @@ def reframe_video(
     if backend_norm == "opencv":
         written = _render_video_opencv(in_p, out_p, plan)
         plan["rendered_frames"] = written
+        plan["audio_preserved"] = _remux_audio_from_source(in_p, out_p)
     else:
         _render_video_ffmpeg(in_p, out_p, plan)
+        plan["audio_preserved"] = bool(_has_audio_stream(out_p))
 
     plan["backend"] = backend_norm
     plan["output_path"] = str(out_p)
