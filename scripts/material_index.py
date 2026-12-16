@@ -15,6 +15,12 @@ _PRESERVED_FEATURE_FIELDS = (
     "camera_motion", "dominant_scene", "scene_tags",
     "start_pose", "end_pose", "subject_position",
     "visual_tags", "framing", "motion_type",
+    "motion_level", "color_mood", "color_palette",
+    "sharpness", "contrast",
+)
+_PRESERVED_TOP_LEVEL_FIELDS = (
+    "semantic_segments", "semantic_scope", "semantic_verified", "transition_anchors",
+    "visual_tags", "framing", "motion_level", "color_mood", "color_palette", "visual_stats",
 )
 
 
@@ -282,7 +288,7 @@ def index_single_asset(
         and prior.get("valid") is True
         and asset_entry["valid"]
     ):
-        for field in ("semantic_segments", "semantic_scope", "semantic_verified", "transition_anchors"):
+        for field in _PRESERVED_TOP_LEVEL_FIELDS:
             if field in prior:
                 asset_entry[field] = prior[field]
         if "sourcing" in prior and "sourcing" not in asset_entry:
@@ -310,8 +316,38 @@ def index_single_asset(
     return asset_entry
 
 
-def build_index(media_roots: List[str], index_path: str, events: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """构建素材库全局特征索引并持久化，记录 source_fingerprint 防篡改。"""
+def enrich_index_with_visual_tags(
+    index: Dict[str, Any],
+    index_path: Optional[str] = None,
+    annotator: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """使用 visual_tagger.enrich_material_index 为索引中的素材补充视觉标签、景别、运动强度与色彩情绪。"""
+    import tempfile
+    try:
+        from scripts.visual_tagger import enrich_material_index
+    except ImportError:
+        from visual_tagger import enrich_material_index
+
+    if index_path:
+        _save_index_atomic(index, index_path)
+        return enrich_material_index(index_path, output_path=index_path, annotator=annotator)
+
+    with tempfile.TemporaryDirectory(prefix="revideo_vtag_") as tmp_dir:
+        tmp_idx = str(Path(tmp_dir) / "material_index.json")
+        _save_index_atomic(index, tmp_idx)
+        return enrich_material_index(tmp_idx, output_path=tmp_idx, annotator=annotator)
+
+
+def build_index(
+    media_roots: List[str],
+    index_path: str,
+    events: Optional[Dict[str, Any]] = None,
+    auto_tag: bool = False,
+    annotator: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """构建素材库全局特征索引并持久化，记录 source_fingerprint 防篡改。
+    当 auto_tag=True 时，调用 visual_tagger.enrich_material_index 自动补充 visual_tags、framing、motion_level 与 color_mood。
+    """
     # 在同一素材指纹下保留人工审核/AI 生成的语义标注。
     # 否则用户补录或复核后重新索引，会把动作证据无声清空。
     previous_assets = {}
@@ -341,6 +377,8 @@ def build_index(media_roots: List[str], index_path: str, events: Optional[Dict[s
         "assets": assets
     }
     _save_index_atomic(doc, index_path)
+    if auto_tag:
+        doc = enrich_index_with_visual_tags(doc, index_path=index_path, annotator=annotator)
     return doc
 
 

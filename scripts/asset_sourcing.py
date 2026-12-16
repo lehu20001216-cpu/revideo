@@ -713,11 +713,165 @@ class LocalCatalogProvider(AssetProvider):
         return dest_path
 
 
+class ExtraProviderAdapter(AssetProvider):
+    """将 scripts/extra_asset_providers.py 的 Protocol 提供者无损桥接到 AssetProvider ABC。"""
+
+    def __init__(
+        self,
+        provider: Any,
+        *,
+        media_type: Optional[str] = None,
+        is_local: Optional[bool] = None,
+        timeout: float = 20.0,
+    ):
+        self.provider = provider
+        self.name = str(getattr(provider, "name", type(provider).__name__))
+        self.media_type = media_type
+        if is_local is None:
+            self.is_local = self.name == "local_image_catalog" or hasattr(provider, "_roots")
+        else:
+            self.is_local = bool(is_local)
+        self.timeout = float(timeout)
+
+    def is_available(self) -> bool:
+        if hasattr(self.provider, "is_available") and callable(self.provider.is_available):
+            return bool(self.provider.is_available())
+        if hasattr(self.provider, "is_configured"):
+            return bool(self.provider.is_configured)
+        if hasattr(self.provider, "_roots"):
+            return any(Path(r).is_dir() for r in getattr(self.provider, "_roots", []))
+        return True
+
+    def search(self, query: SearchQuery, limit: int = 5) -> List[SourcedAssetCandidate]:
+        if not self.is_available():
+            return []
+        effective_media_type = self.media_type if self.media_type is not None else query.media_type
+        raw_items = self.provider.search(
+            query.query_text,
+            media_type=effective_media_type,
+            limit=limit,
+        )
+        candidates: List[SourcedAssetCandidate] = []
+        for item in raw_items:
+            mtype = str(getattr(item, "media_type", "image") or "image")
+            w = int(getattr(item, "width", 0) or 0) or None
+            h = int(getattr(item, "height", 0) or 0) or None
+            dur_raw = getattr(item, "duration_s", None)
+            if dur_raw is not None:
+                duration_s = float(dur_raw)
+            elif mtype == "image":
+                duration_s = max(float(query.min_duration or 1.0), 3.0)
+            else:
+                duration_s = max(float(query.min_duration or 1.0), 3.0)
+            local_path = getattr(item, "local_path", None)
+            download_url = str(local_path or getattr(item, "url", "") or "")
+            if not download_url:
+                continue
+            candidates.append(SourcedAssetCandidate(
+                provider=str(getattr(item, "provider", self.name) or self.name),
+                provider_asset_id=str(getattr(item, "asset_id", "") or ""),
+                title=str(getattr(item, "title", "") or ""),
+                download_url=download_url,
+                duration_seconds=duration_s,
+                width=w,
+                height=h,
+                orientation=classify_orientation(w, h),
+                preview_url=str(getattr(item, "preview_url", "") or ""),
+                tags=list(getattr(item, "tags", []) or []),
+                license=str(getattr(item, "license", "") or "unknown"),
+                attribution=str(getattr(item, "attribution", "") or ""),
+                metadata={
+                    "media_type": mtype,
+                    "local_path": local_path,
+                    "extra_provider": True,
+                },
+            ))
+        return candidates[:limit]
+
+    def download(self, candidate: SourcedAssetCandidate, dest_dir: Path) -> Path:
+        meta = candidate.metadata if isinstance(candidate.metadata, dict) else {}
+        local_src = meta.get("local_path") or candidate.download_url
+        dest_dir = Path(dest_dir)
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        if local_src and Path(str(local_src)).is_file():
+            src = Path(str(local_src))
+            suffix = src.suffix or (".png" if meta.get("media_type") == "image" else ".mp4")
+            fname = f"{_sanitize_filename(self.name)}_{_sanitize_filename(candidate.provider_asset_id)}{suffix}"
+            dest_path = dest_dir / fname
+            if src.resolve() != dest_path.resolve():
+                shutil.copy2(src, dest_path)
+            return dest_path
+        parsed = urllib.parse.urlparse(candidate.download_url)
+        suffix = Path(parsed.path).suffix.lower()
+        if not suffix:
+            suffix = ".png" if meta.get("media_type") == "image" else ".mp4"
+        fname = f"{_sanitize_filename(self.name)}_{_sanitize_filename(candidate.provider_asset_id)}{suffix}"
+        dest_path = dest_dir / fname
+        return _download_http_file(candidate.download_url, dest_path, timeout=self.timeout * 2)
+
+
+def _build_extra_provider_instances(
+    extra_provider_names: Sequence[str],
+    image_catalog_dir: Optional[str] = None,
+    offline: bool = False,
+) -> List[ExtraProviderAdapter]:
+    """根据名称与本地图片目录实例化 extra_asset_providers 并用 ExtraProviderAdapter 包装。"""
+    try:
+        from scripts.extra_asset_providers import (
+            LocalImageCatalogProvider,
+            OpenverseProvider,
+            UnsplashProvider,
+            WikimediaCommonsProvider,
+        )
+    except ImportError:
+        from extra_asset_providers import (  # type: ignore[no-redef]
+            LocalImageCatalogProvider,
+            OpenverseProvider,
+            UnsplashProvider,
+            WikimediaCommonsProvider,
+        )
+
+    adapters: List[ExtraProviderAdapter] = []
+    seen: set = set()
+    norm_names: List[str] = []
+    for raw in extra_provider_names:
+        for part in str(raw or "").split(","):
+            tok = part.strip().lower()
+            if tok and tok not in norm_names:
+                norm_names.append(tok)
+
+    if image_catalog_dir and Path(image_catalog_dir).is_dir():
+        adapter = ExtraProviderAdapter(
+            LocalImageCatalogProvider(image_catalog_dir),
+            is_local=True,
+        )
+        if adapter.is_available():
+            adapters.append(adapter)
+            seen.add("local_image_catalog")
+
+    if offline:
+        return adapters
+
+    for name in norm_names:
+        if name in ("wikimedia", "wikimedia_commons") and "wikimedia_commons" not in seen:
+            adapters.append(ExtraProviderAdapter(WikimediaCommonsProvider(), is_local=False))
+            seen.add("wikimedia_commons")
+        elif name == "unsplash" and "unsplash" not in seen:
+            adapters.append(ExtraProviderAdapter(UnsplashProvider(), is_local=False))
+            seen.add("unsplash")
+        elif name == "openverse" and "openverse" not in seen:
+            adapters.append(ExtraProviderAdapter(OpenverseProvider(), is_local=False))
+            seen.add("openverse")
+    return adapters
+
+
 def build_default_providers(
     provider_names: Optional[Sequence[str]] = None,
     catalog_dir: Optional[str] = None,
     catalog_manifest: Optional[str] = None,
     offline: bool = False,
+    extra_providers: Optional[Sequence[str]] = None,
+    image_catalog_dir: Optional[str] = None,
 ) -> List[AssetProvider]:
     """按配置构建有序素材提供者链（离线模式下仅保留本地目录提供者）。"""
     providers: List[AssetProvider] = []
@@ -731,15 +885,28 @@ def build_default_providers(
         if local_provider.is_available():
             providers.append(local_provider)
 
-    if offline:
-        return providers
+    extra_names = list(extra_providers or [])
+    for n in names:
+        if n in ("wikimedia", "wikimedia_commons", "unsplash", "openverse", "local_image_catalog"):
+            extra_names.append(n)
 
-    remote_order = [n for n in names if n in ("pexels", "pixabay")] if names else ["pexels", "pixabay"]
-    for name in remote_order:
-        if name == "pexels":
-            providers.append(PexelsVideoProvider())
-        elif name == "pixabay":
-            providers.append(PixabayVideoProvider())
+    if not offline:
+        video_names = [n for n in names if n in ("pexels", "pixabay")]
+        remote_order = video_names if names else ["pexels", "pixabay"]
+        for name in remote_order:
+            if name == "pexels":
+                providers.append(PexelsVideoProvider())
+            elif name == "pixabay":
+                providers.append(PixabayVideoProvider())
+
+    if extra_names or image_catalog_dir:
+        providers.extend(
+            _build_extra_provider_instances(
+                extra_names,
+                image_catalog_dir=image_catalog_dir,
+                offline=offline,
+            )
+        )
     return providers
 
 
@@ -752,20 +919,66 @@ class AssetSourcer:
         download_dir: Optional[str] = None,
         offline: bool = False,
         auto_verify_sourced: bool = False,
+        image_providers: Optional[Sequence[Any]] = None,
+        allow_image_fallback: bool = False,
+        motion_backend: str = "auto",
     ):
         self.providers: List[AssetProvider] = list(providers) if providers is not None else build_default_providers(offline=offline)
         self.download_dir = Path(download_dir) if download_dir else Path("sourced_assets")
         self.offline = bool(offline)
         self.auto_verify_sourced = bool(auto_verify_sourced)
+        self.image_providers: List[Any] = list(image_providers) if image_providers is not None else []
+        self.allow_image_fallback = bool(allow_image_fallback) or bool(self.image_providers)
+        raw_backend = str(motion_backend or "auto").strip().lower()
+        if raw_backend == "auto":
+            self.motion_backend = "ffmpeg" if shutil.which("ffmpeg") else "python"
+        else:
+            self.motion_backend = raw_backend
 
     def _active_providers(self) -> List[AssetProvider]:
         active: List[AssetProvider] = []
         for p in self.providers:
-            if self.offline and not isinstance(p, LocalCatalogProvider):
+            is_local = isinstance(p, LocalCatalogProvider) or bool(getattr(p, "is_local", False))
+            if self.offline and not is_local:
                 continue
             if p.is_available():
                 active.append(p)
         return active
+
+    def _active_image_providers(self) -> List[Any]:
+        """收集可用于 Image-to-Ken-Burns 降级的 extra_asset_providers 提供者实例。"""
+        if not self.allow_image_fallback:
+            return []
+        raw_list: List[Any] = []
+        seen_ids: set = set()
+
+        def _maybe_add(prov: Any) -> None:
+            if isinstance(prov, ExtraProviderAdapter):
+                if self.offline and not prov.is_local:
+                    return
+                if not prov.is_available():
+                    return
+                inner = prov.provider
+            else:
+                inner = prov
+                is_local = getattr(inner, "name", "") == "local_image_catalog" or hasattr(inner, "_roots")
+                if self.offline and not is_local:
+                    return
+                if hasattr(inner, "is_configured") and not inner.is_configured:
+                    return
+                if hasattr(inner, "_roots") and not any(Path(r).is_dir() for r in getattr(inner, "_roots", [])):
+                    return
+            obj_id = id(inner)
+            if obj_id not in seen_ids:
+                seen_ids.add(obj_id)
+                raw_list.append(inner)
+
+        for p in self.image_providers:
+            _maybe_add(p)
+        for p in self.providers:
+            if isinstance(p, ExtraProviderAdapter):
+                _maybe_add(p)
+        return raw_list
 
     def _build_semantic_annotations(
         self,
@@ -846,10 +1059,34 @@ class AssetSourcer:
             }
 
         active_providers = self._active_providers()
+        active_image_providers = self._active_image_providers()
         shot_by_id = {
             s.get("id"): s for s in events.get("shots", [])
             if isinstance(s, dict)
         }
+
+        raw_fps = events.get("fps_str") or events.get("fps") or 30.0
+        try:
+            events_fps = float(Fraction(str(raw_fps)))
+            if events_fps <= 0:
+                events_fps = 30.0
+        except Exception:
+            events_fps = 30.0
+        ev_size = events.get("size")
+        ev_w = int(ev_size[0]) if isinstance(ev_size, (list, tuple)) and len(ev_size) >= 2 and ev_size[0] else 1280
+        ev_h = int(ev_size[1]) if isinstance(ev_size, (list, tuple)) and len(ev_size) >= 2 and ev_size[1] else 720
+
+        image_orchestrator = None
+        if active_image_providers:
+            try:
+                from scripts.extra_asset_providers import ImageToClipFallbackOrchestrator
+            except ImportError:
+                from extra_asset_providers import ImageToClipFallbackOrchestrator  # type: ignore[no-redef]
+            image_orchestrator = ImageToClipFallbackOrchestrator(
+                active_image_providers,
+                output_dir=self.download_dir,
+                motion_backend=self.motion_backend,
+            )
 
         results: List[SourcedAssetResult] = []
         manual_plan: List[Dict[str, Any]] = []
@@ -868,7 +1105,7 @@ class AssetSourcer:
             )
             query = build_search_query(req)
 
-            if not active_providers:
+            if not active_providers and image_orchestrator is None:
                 reason = (
                     "offline_mode_no_local_catalog"
                     if self.offline
@@ -908,6 +1145,91 @@ class AssetSourcer:
                     diversity_adj = sc - (0.35 if cand_key in used_candidate_keys else 0.0)
                     if best_pair is None or diversity_adj > best_pair[2]:
                         best_pair = (provider, cand, diversity_adj)
+
+            if best_pair is None and image_orchestrator is not None:
+                try:
+                    # 向上取整到整秒，避免循环小数（如 1.6667s）在 ffmpeg -ss 寻帧时因 0.00003s 误差跳过首帧
+                    import math as _math
+                    min_dur = max(req.duration_seconds + 0.5, req.duration_seconds * 1.2)
+                    synth_dur = float(_math.ceil(min_dur))
+                    fb_req = {
+                        "query": query.query_text,
+                        "duration_s": synth_dur,
+                        "width": req.min_width or ev_w,
+                        "height": req.min_height or ev_h,
+                        "fps": events_fps,
+                        "camera_motion": req.camera_motion,
+                        "shot_id": sid if isinstance(sid, int) else None,
+                        "tags": list(req.visual_tags),
+                    }
+                    fb_res = image_orchestrator.fulfill_shot(
+                        fb_req,
+                        prefer_video=False,
+                        limit_per_provider=max_candidates_per_shot,
+                    )
+                    if fb_res.errors:
+                        provider_errors.extend(fb_res.errors)
+                    if fb_res.status == "image_promoted" and fb_res.clip_path and fb_res.candidate is not None:
+                        img_cand = fb_res.candidate
+                        synth_cand = SourcedAssetCandidate(
+                            provider=img_cand.provider,
+                            provider_asset_id=img_cand.asset_id,
+                            title=img_cand.title,
+                            download_url=fb_res.clip_path,
+                            duration_seconds=synth_dur,
+                            width=fb_res.motion_result.width if fb_res.motion_result else ev_w,
+                            height=fb_res.motion_result.height if fb_res.motion_result else ev_h,
+                            orientation=classify_orientation(
+                                fb_res.motion_result.width if fb_res.motion_result else ev_w,
+                                fb_res.motion_result.height if fb_res.motion_result else ev_h,
+                            ),
+                            fps=events_fps,
+                            preview_url=img_cand.preview_url,
+                            tags=list(img_cand.tags),
+                            license=img_cand.license or "unknown",
+                            attribution=img_cand.attribution or "",
+                            metadata={
+                                "promoted_from_image": True,
+                                "source_image_path": img_cand.local_path,
+                                "motion_preset": fb_res.motion_result.resolved_preset if fb_res.motion_result else "auto",
+                            },
+                        )
+                        synth_cand.score = score_sourced_candidate(req, synth_cand)
+                        sourcing_meta = {
+                            "provider": img_cand.provider,
+                            "provider_asset_id": img_cand.asset_id,
+                            "query": query.query_text,
+                            "target_shot_id": sid,
+                            "license": synth_cand.license,
+                            "attribution": synth_cand.attribution,
+                            "candidate_score": synth_cand.score,
+                            "promoted_from_image": True,
+                            "source_image_path": img_cand.local_path,
+                            "motion_preset": fb_res.motion_result.resolved_preset if fb_res.motion_result else "auto",
+                        }
+                        semantic_ann = self._build_semantic_annotations(req, synth_cand, synth_dur)
+                        asset_entry = index_single_asset(
+                            str(fb_res.clip_path),
+                            source_origin="sourced",
+                            sourcing_meta=sourcing_meta,
+                            semantic_annotations=semantic_ann,
+                        )
+                        if not asset_entry.get("valid"):
+                            raise RuntimeError(f"Synthesized Ken Burns clip failed probe: {asset_entry.get('quality_flags')}")
+                        used_candidate_keys.add((img_cand.provider, img_cand.asset_id))
+                        newly_indexed_assets.append(asset_entry)
+                        results.append(SourcedAssetResult(
+                            shot_id=sid,
+                            status="sourced",
+                            query=query.to_dict(),
+                            provider=f"{img_cand.provider}+image_motion",
+                            local_path=str(fb_res.clip_path),
+                            asset_entry=asset_entry,
+                            candidate=synth_cand.to_dict(),
+                        ))
+                        continue
+                except Exception as exc:
+                    provider_errors.append(f"image_fallback: {type(exc).__name__}: {exc}")
 
             if best_pair is None:
                 status = "offline_fallback" if provider_errors else "no_results"

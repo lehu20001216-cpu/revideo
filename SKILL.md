@@ -57,9 +57,9 @@ description: "复刻剪辑视频：同一段音乐、逐帧照搬参考片的切
 ### 5. 编排、分镜单与可播放 HTML 预览（强制前置卡点）
 严格按 [references/editor-review.md](references/editor-review.md) 流程推进：
 0. **智能素材匹配与缺口自动补齐（可选三模式）**：
-   - 运行 `python -X utf8 scripts/smart_workflow.py --events events.json --asset-mode <local|hybrid|sourced> [--media-root <本地素材目录>] [--catalog-dir <离线目录>] [--compose] --out-dir <输出目录>`。
+   - 运行 `python -X utf8 scripts/smart_workflow.py --events events.json --asset-mode <local|hybrid|sourced> [--media-root <本地素材目录>] [--catalog-dir <离线目录>] [--auto-tag] [--image-catalog-dir <静图目录> --image-fallback] [--review-report review.html] [--compose] --out-dir <输出目录>`。
    - `local` 仅使用本地素材；`hybrid` 先匹配本地素材（校验时长、方向/宽高比、场景/主体/动作/标签），仅对缺口镜头按需求自动检索并回写本地索引；`sourced` 可在无本地素材池时全量按参考片需求检索并组接。
-   - 外部检索支持 `PEXELS_API_KEY`（Pexels）、`PIXABAY_API_KEY`（Pixabay）与离线 `local_catalog`；无 Key 或 `--offline` 时优雅降级并输出 `sourcing_plan.json` 与 `capture_task_sheet.md`。所有模式产出均为 `proposed`，仍须经人工确认与审批门禁（`approve`）后才允许渲染。
+   - 外部检索支持 `PEXELS_API_KEY`（Pexels）、`PIXABAY_API_KEY`（Pixabay）、离线 `local_catalog`，以及扩展提供者（`--extra-providers wikimedia,unsplash,openverse`）与 `--image-fallback` 静图 Ken Burns 自动降级；`--auto-tag` 可自动补充 `visual_tags/framing/motion_level/color_mood`；无 Key 或 `--offline` 时优雅降级并输出 `sourcing_plan.json` 与 `capture_task_sheet.md`。所有模式产出均为 `proposed`，仍须经人工确认与审批门禁（`approve`）后才允许渲染（通过 `visual_review.py` 单镜替换后同样自动回退为 `proposed`，须重新审批）。
 1. **分镜单先行**：每镜列清起止帧、重音帧、一句话目的（观众看什么）、景别、转向方向、主色调、候选 `素材@秒`。
 2. **画质链防劣退**：从源素材单次 Lanczos 复合重采样（裁切、缩放、推拉、旋转一次完成）；严禁整镜帧平均；严禁全屏加高频伪噪点；结合 `cas=0.35` 锐化。
 3. **调色与抠像核验**：参考片提亮 5 倍确认背景灰度；动效型调色在 Lab 空间做逐通道直方图规定化；人物动作严禁倒放（改用 swing 曲线）。
@@ -67,7 +67,7 @@ description: "复刻剪辑视频：同一段音乐、逐帧照搬参考片的切
 5. **用户手机端看片验收**：手机实放确认视觉逻辑与节奏。**用户确认前不启动耗时的正式全片渲染**。
 
 ### 6. 渲染
-- **常规硬切/转场**：`$P $T/remake.py events.json out.mp4 [--transition fade:6]`。音源优先 `--music`，其次 `music.song`，最后 `events.ref` 原声；仅 `music.song` 默认使用 `song_offset`，其余起点默认 0，`--offset` 显式覆盖。缺音轨或音源不足会失败。事件表中的相对素材/音源路径相对事件表目录，命令行路径相对工作目录。
+- **常规硬切/转场**：`$P $T/remake.py events.json out.mp4 [--transition fade:6] [--smart-reframe] [--color-grade --reference-color ref.mp4] [--overlays subs.srt] [--review-report review.html] [--contact-sheet sheet.png]`。音源优先 `--music`，其次 `music.song`，最后 `events.ref` 原声；仅 `music.song` 默认使用 `song_offset`，其余起点默认 0，`--offset` 显式覆盖。缺音轨或音源不足会失败。事件表中的相对素材/音源路径相对事件表目录，命令行路径相对工作目录。可选后期阶段均默认关闭，不影响既有渲染契约。
 - **动效/复杂运动**：按项目写 `render.py`，帧号严格读自 `events.json`。
 - **局部补帧**：低帧率慢放只允许在单镜头内部使用本地 RIFE v4.6 插帧，**绝对严禁跨转场补帧**。音视频分离拼接，防音频 1 帧溢出漂移。
 

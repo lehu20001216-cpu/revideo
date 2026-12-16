@@ -20,7 +20,12 @@ from scripts.gap_analyzer import (
     evaluate_contract_match,
     generate_capture_task_sheet,
 )
-from scripts.material_index import CURRENT_SCHEMA_VERSION, build_index, load_index
+from scripts.material_index import (
+    CURRENT_SCHEMA_VERSION,
+    build_index,
+    enrich_index_with_visual_tags,
+    load_index,
+)
 from scripts.shot_contract import ShotContract, evaluate_match_cut_transition, validate_contracts
 from scripts.smart_compose import compose
 from scripts.smart_match import enumerate_windows, propose
@@ -262,6 +267,16 @@ def run_smart_workflow(
     allow_forced_fill: bool = False,
     task_sheet_out: Optional[str] = None,
     sourcing_plan_out: Optional[str] = None,
+    auto_tag: bool = False,
+    extra_providers: Optional[Sequence[str]] = None,
+    image_catalog_dir: Optional[str] = None,
+    image_providers: Optional[Sequence[Any]] = None,
+    allow_image_fallback: bool = False,
+    smart_reframe: bool = False,
+    color_grade: Optional[Any] = None,
+    overlays: Optional[Any] = None,
+    review_report_out: Optional[str] = None,
+    contact_sheet_out: Optional[str] = None,
 ) -> Dict[str, Any]:
     """端到端智能复刻工作流编排，统一支持三种素材模式：
     - local: 仅使用本地素材池，不触发自动检索；
@@ -278,6 +293,7 @@ def run_smart_workflow(
 
     # 1. 初始化素材索引
     effective_index_path: Optional[str] = index_path
+    built_fresh_index = False
     if mode == "sourced":
         current_index: Dict[str, Any] = {
             "schema_version": CURRENT_SCHEMA_VERSION,
@@ -288,7 +304,8 @@ def run_smart_workflow(
     elif media_roots:
         roots = [str(r) for r in media_roots if r]
         effective_index_path = index_path or str(Path(download_dir or ".") / "material_index.json")
-        current_index = build_index(roots, effective_index_path, events=events)
+        current_index = build_index(roots, effective_index_path, events=events, auto_tag=auto_tag)
+        built_fresh_index = True
     elif index_path and Path(index_path).is_file():
         current_index = load_index(index_path)
     else:
@@ -296,6 +313,17 @@ def run_smart_workflow(
             "schema_version": CURRENT_SCHEMA_VERSION,
             "assets": [],
         }
+
+    if auto_tag and not built_fresh_index and current_index.get("assets"):
+        needs_enrich = any(
+            isinstance(a, dict) and (not a.get("visual_tags") or not a.get("color_mood"))
+            for a in current_index.get("assets", [])
+        )
+        if needs_enrich:
+            current_index = enrich_index_with_visual_tags(
+                current_index,
+                index_path=effective_index_path,
+            )
 
     # 2. 初始覆盖率与缺口分析
     initial_gaps = analyze_reference_coverage(
@@ -317,13 +345,18 @@ def run_smart_workflow(
                 catalog_dir=catalog_dir,
                 catalog_manifest=catalog_manifest,
                 offline=offline,
+                extra_providers=extra_providers,
+                image_catalog_dir=image_catalog_dir,
             )
         )
+        effective_image_fallback = bool(allow_image_fallback) or bool(image_providers) or bool(image_catalog_dir)
         sourcer = AssetSourcer(
             providers=active_providers,
             download_dir=download_dir,
             offline=offline,
             auto_verify_sourced=auto_verify_sourced,
+            image_providers=image_providers,
+            allow_image_fallback=effective_image_fallback,
         )
         current_index, sourcing_report = sourcer.source_for_gaps(
             initial_gaps,
@@ -332,6 +365,11 @@ def run_smart_workflow(
             index_path=effective_index_path,
             sourcing_plan_out=sourcing_plan_out,
         )
+        if auto_tag and sourcing_report.get("sourced_count", 0) > 0:
+            current_index = enrich_index_with_visual_tags(
+                current_index,
+                index_path=effective_index_path,
+            )
 
     # 4. 获取后复查覆盖率
     final_gaps = (
@@ -405,7 +443,26 @@ def run_smart_workflow(
         proposed["smart_workflow"]["mode"] = events.get("mode", "reference")
         proposed["smart_workflow"]["asset_mode"] = mode
 
-    return {
+    # 仅在显式配置时写入可选后期管线配置，默认保持原计划结构 100% 不变
+    if smart_reframe:
+        if isinstance(smart_reframe, dict):
+            proposed["reframe"] = dict(smart_reframe)
+        else:
+            proposed["reframe"] = {"enabled": True}
+    if color_grade:
+        if isinstance(color_grade, dict):
+            proposed["color_grade"] = dict(color_grade)
+        elif isinstance(color_grade, str):
+            proposed["color_grade"] = {"enabled": True, "reference": color_grade}
+        else:
+            proposed["color_grade"] = {"enabled": True}
+    if overlays:
+        if isinstance(overlays, dict):
+            proposed["overlays"] = dict(overlays)
+        elif isinstance(overlays, str):
+            proposed["overlays"] = {"enabled": True, "track": overlays}
+
+    result_payload: Dict[str, Any] = {
         "status": "ready",
         "asset_mode": mode,
         "index": current_index,
@@ -415,6 +472,20 @@ def run_smart_workflow(
         "candidates": candidates,
         "proposed": proposed,
     }
+
+    if review_report_out or contact_sheet_out:
+        try:
+            from scripts.visual_review import generate_contact_sheet, generate_html_review_report
+        except ImportError:
+            from visual_review import generate_contact_sheet, generate_html_review_report  # type: ignore[no-redef]
+        if review_report_out:
+            report_path = generate_html_review_report(proposed, review_report_out)
+            result_payload["review_report_path"] = report_path
+        if contact_sheet_out:
+            sheet_path = generate_contact_sheet(proposed, contact_sheet_out)
+            result_payload["contact_sheet_path"] = sheet_path
+
+    return result_payload
 
 
 def _build_cli_parser() -> argparse.ArgumentParser:
@@ -453,6 +524,21 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     parser.add_argument("--beam-width", type=int, default=8, help="波束搜索宽度（启用 --compose 时有效）")
     parser.add_argument("--preset", default="default", help="打分预设（default / travelogue）")
     parser.add_argument("--allow-forced-fill", action="store_true", help="显式授权在存在缺口时降级强行填充")
+    parser.add_argument("--auto-tag", action="store_true", help="使用 visual_tagger 为素材自动补充 visual_tags/framing/motion_level/color_mood")
+    parser.add_argument(
+        "--extra-providers",
+        action="append",
+        default=[],
+        help="启用的扩展素材提供者（如 wikimedia、unsplash、openverse、local_image_catalog，可重复或逗号分隔）",
+    )
+    parser.add_argument("--image-catalog-dir", help="本地静图目录（配合 --image-fallback 自动合成 Ken Burns 镜头）")
+    parser.add_argument("--image-fallback", action="store_true", help="视频提供者无匹配时启用静图 Ken Burns 动效降级")
+    parser.add_argument("--smart-reframe", action="store_true", help="在方案中启用跨比例智能重构图（smart_reframe）")
+    parser.add_argument("--color-grade", action="store_true", help="在方案中启用自动调色风格匹配（color_grade）")
+    parser.add_argument("--reference-color", help="调色参考视频/图片、色彩配置 JSON 或 .cube LUT 路径（自动启用 --color-grade）")
+    parser.add_argument("--overlays", "--overlay-track", dest="overlays", help="字幕/花字覆盖轨路径（.srt / .ass / .json）")
+    parser.add_argument("--review-report", help="生成并排视觉审片 HTML 报告路径（visual_review）")
+    parser.add_argument("--contact-sheet", help="生成并排视觉审片 PNG 联系表路径（visual_review）")
     parser.add_argument("--out-dir", required=True, help="输出目录（写入 proposed/candidates/report 等产物）")
     return parser
 
@@ -470,6 +556,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     download_dir = args.download_dir or str(out_dir / "sourced_assets")
     task_sheet_out = str(out_dir / "capture_task_sheet.md")
     sourcing_plan_out = str(out_dir / "sourcing_plan.json")
+
+    color_grade_opt: Optional[Any] = None
+    if args.reference_color:
+        color_grade_opt = {"enabled": True, "reference": args.reference_color}
+    elif args.color_grade:
+        color_grade_opt = {"enabled": True}
 
     result = run_smart_workflow(
         events=events,
@@ -491,6 +583,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         allow_forced_fill=args.allow_forced_fill,
         task_sheet_out=task_sheet_out,
         sourcing_plan_out=sourcing_plan_out,
+        auto_tag=args.auto_tag,
+        extra_providers=args.extra_providers or None,
+        image_catalog_dir=args.image_catalog_dir,
+        allow_image_fallback=args.image_fallback,
+        smart_reframe=args.smart_reframe,
+        color_grade=color_grade_opt,
+        overlays=args.overlays,
+        review_report_out=args.review_report,
+        contact_sheet_out=args.contact_sheet,
     )
 
     if result.get("candidates") is not None:
