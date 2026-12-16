@@ -380,7 +380,13 @@ def _maybe_smart_reframe_shot(src, shot, W, H, fr, fps, want_n, is_img, tmp, ref
     shot_rf = shot.get('reframe')
     if shot_rf is False or (isinstance(shot_rf, dict) and shot_rf.get('enabled') is False):
         return src, shot.get('material_in', 0), False
-    effective_cfg = shot_rf if isinstance(shot_rf, dict) else reframe_cfg
+    if isinstance(shot_rf, dict):
+        effective_cfg = shot_rf
+    elif shot_rf is True:
+        effective_cfg = dict(reframe_cfg) if isinstance(reframe_cfg, dict) else {'enabled': True}
+        effective_cfg['enabled'] = True
+    else:
+        effective_cfg = reframe_cfg
     if not effective_cfg:
         return src, shot.get('material_in', 0), False
 
@@ -425,7 +431,7 @@ def _maybe_smart_reframe_shot(src, shot, W, H, fr, fps, want_n, is_img, tmp, ref
     ], check=True)
 
     reframed_vid = os.path.join(tmp, f"reframed_{shot['id']:03d}.mp4")
-    backend = str(effective_cfg.get('backend', 'ffmpeg')) if isinstance(effective_cfg, dict) else 'ffmpeg'
+    backend = str(effective_cfg.get('backend', 'ffmpeg')).strip().lower() if isinstance(effective_cfg, dict) else 'ffmpeg'
     try:
         reframe_video(
             trimmed_in,
@@ -437,6 +443,8 @@ def _maybe_smart_reframe_shot(src, shot, W, H, fr, fps, want_n, is_img, tmp, ref
             use_face_boost=use_face_boost,
         )
     except Exception:
+        if backend == 'opencv':
+            raise
         reframe_video(
             trimmed_in,
             reframed_vid,
@@ -478,15 +486,21 @@ def _apply_color_grade_stage(in_video, out_video, color_cfg, ev, resolve_fn, fr,
 
     raw_lut = color_cfg.get('lut')
     raw_ref = color_cfg.get('reference') or color_cfg.get('value')
-    from_cli = bool(color_cfg.get('_from_cli', False))
+    ref_from_cli = bool(color_cfg.get('_reference_from_cli', False))
+    lut_from_cli = bool(color_cfg.get('_lut_from_cli', False))
+    if color_cfg.get('_from_cli') and not ref_from_cli and not lut_from_cli:
+        if raw_ref:
+            ref_from_cli = True
+        elif raw_lut:
+            lut_from_cli = True
 
-    def _res(p):
-        return str(Path(p).resolve()) if from_cli else resolve_fn(p)
+    def _res(p, is_cli_path):
+        return str(Path(p).resolve()) if is_cli_path else resolve_fn(p)
 
     lut_file = None
     vf = None
-    if raw_lut:
-        lut_path = Path(_res(raw_lut))
+    if raw_lut and not (ref_from_cli and raw_ref):
+        lut_path = Path(_res(raw_lut, lut_from_cli))
         if not lut_path.is_file():
             raise FileNotFoundError(f'调色 LUT 文件不存在：{lut_path}')
         dummy = ColorProfile(50.0, 10.0, 0.0, 5.0, 0.0, 5.0, {'r': {'p5': 0, 'p50': 128, 'p95': 255}, 'g': {'p5': 0, 'p50': 128, 'p95': 255}, 'b': {'p5': 0, 'p50': 128, 'p95': 255}}, 0.5, 0.2, 0.2, 0.0, 0.0)
@@ -494,10 +508,10 @@ def _apply_color_grade_stage(in_video, out_video, color_cfg, ev, resolve_fn, fr,
     else:
         if not raw_ref:
             raw_ref = ev.get('ref')
-            from_cli = False
+            ref_from_cli = False
         if not raw_ref:
             raise ValueError('启用了 color_grade 但未提供 --reference-color、color_grade.reference、color_grade.lut 或 events.ref')
-        ref_path = Path(_res(raw_ref))
+        ref_path = Path(_res(raw_ref, ref_from_cli))
         if not ref_path.is_file():
             raise FileNotFoundError(f'调色参考文件不存在：{ref_path}')
         if ref_path.suffix.lower() == '.cube':
@@ -607,7 +621,7 @@ def main():
         color_extra = {}
         if o.reference_color:
             color_extra['reference'] = o.reference_color
-            color_extra['_from_cli'] = True
+            color_extra['_reference_from_cli'] = True
         if o.color_grade_strength is not None:
             color_extra['strength'] = o.color_grade_strength
     color_grade_cfg = _resolve_optional_flag_config(
@@ -615,6 +629,8 @@ def main():
         ev.get('color_grade'),
         extra_cli=color_extra,
     )
+    if color_grade_cfg and o.reference_color:
+        color_grade_cfg.pop('lut', None)
     overlay_extra = {'track': o.overlays, '_from_cli': True} if o.overlays else None
     overlays_cfg = _resolve_optional_flag_config(
         bool(o.overlays),

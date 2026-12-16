@@ -6,11 +6,17 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import cv2
 import numpy as np
 
-from scripts.asset_sourcing import ExtraProviderAdapter, SearchQuery
+from scripts.asset_sourcing import (
+    AssetSourcer,
+    ExtraProviderAdapter,
+    SearchQuery,
+    SourcedAssetCandidate,
+)
 from scripts.color_grade import extract_color_profile, generate_cube_lut
 from scripts.extra_asset_providers import (
     LocalImageCatalogProvider,
@@ -18,8 +24,12 @@ from scripts.extra_asset_providers import (
     UnsplashProvider,
     WikimediaCommonsProvider,
 )
-from scripts.material_index import build_index, index_single_asset
-from scripts.remake import probe
+from scripts.material_index import (
+    build_index,
+    enrich_index_with_visual_tags,
+    index_single_asset,
+)
+from scripts.remake import _maybe_smart_reframe_shot, probe
 from scripts.smart_schema import fingerprint_render_plan
 from scripts.smart_workflow import approve, run_smart_workflow
 from scripts.visual_review import reapprove_swapped_plan, swap_shot_asset
@@ -150,11 +160,11 @@ class TestPipelineIntegration(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def _run_remake(self, plan_path: Path, out_path: Path, extra_args=None) -> subprocess.CompletedProcess:
+    def _run_remake(self, plan_path: Path, out_path: Path, extra_args=None, cwd=None) -> subprocess.CompletedProcess:
         cmd = [sys.executable, "-X", "utf8", str(REMAKE_SCRIPT), str(plan_path), str(out_path)]
         if extra_args:
             cmd.extend(extra_args)
-        return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=cwd)
 
     # ------------------------------------------------------------------
     # 1. Auto Visual Tagging -> material_index & smart_workflow
@@ -631,6 +641,291 @@ class TestPipelineIntegration(unittest.TestCase):
         proc = self._run_remake(plan_path, out_mp4)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertTrue(out_mp4.is_file())
+
+    # ------------------------------------------------------------------
+    # 8. Audit Edge Cases (PR #11 Follow-up)
+    # ------------------------------------------------------------------
+    def test_per_shot_reframe_true_works_when_global_reframe_is_off(self) -> None:
+        wide_clip = _make_video(
+            self.root / "wide_per_shot.mp4",
+            width=320,
+            height=180,
+            fps=15,
+            duration_s=2.0,
+            bgr_color=(20, 20, 25),
+            right_subject=True,
+        )
+        plan_naive = {
+            "fps": 15.0,
+            "fps_str": "15/1",
+            "frames": 15,
+            "size": [120, 200],
+            "audio": {"mode": "none"},
+            "shots": [
+                {"id": 1, "start": 0, "end": 15, "material": str(wide_clip), "material_in": 0.0},
+            ],
+        }
+        plan_per_shot = {
+            "fps": 15.0,
+            "fps_str": "15/1",
+            "frames": 15,
+            "size": [120, 200],
+            "audio": {"mode": "none"},
+            "shots": [
+                {
+                    "id": 1,
+                    "start": 0,
+                    "end": 15,
+                    "material": str(wide_clip),
+                    "material_in": 0.0,
+                    "reframe": True,
+                },
+            ],
+        }
+        p_naive_json = self.root / "per_shot_naive.json"
+        p_rf_json = self.root / "per_shot_rf.json"
+        p_naive_json.write_text(json.dumps(plan_naive, indent=2), encoding="utf-8")
+        p_rf_json.write_text(json.dumps(plan_per_shot, indent=2), encoding="utf-8")
+
+        out_naive = self.root / "per_shot_naive.mp4"
+        out_rf = self.root / "per_shot_rf.mp4"
+        self.assertEqual(self._run_remake(p_naive_json, out_naive).returncode, 0)
+        # No top-level reframe and no --smart-reframe flag: per-shot "reframe": true must still take effect
+        proc_rf = self._run_remake(p_rf_json, out_rf)
+        self.assertEqual(proc_rf.returncode, 0, proc_rf.stderr)
+
+        naive_mean = float(np.mean(_read_first_frame(out_naive)))
+        reframed_mean = float(np.mean(_read_first_frame(out_rf)))
+        self.assertGreater(reframed_mean, naive_mean + 20.0)
+
+    def test_cli_reference_color_overrides_plan_lut_and_resolves_relative_paths_correctly(self) -> None:
+        plan_dir = self.root / "plan_subdir"
+        other_cwd = self.root / "other_cwd"
+        plan_dir.mkdir(parents=True, exist_ok=True)
+        other_cwd.mkdir(parents=True, exist_ok=True)
+
+        cool_src = _make_video(
+            plan_dir / "cool_src.mp4",
+            width=160,
+            height=90,
+            fps=15,
+            duration_s=2.0,
+            bgr_color=(210, 120, 45),
+        )
+        warm_ref = _make_video(
+            other_cwd / "warm_ref_cli.mp4",
+            width=160,
+            height=90,
+            fps=15,
+            duration_s=2.0,
+            bgr_color=(45, 130, 225),
+        )
+        # Identity/cool LUT placed relative to events.json
+        cool_lut = plan_dir / "cool_identity.cube"
+        generate_cube_lut(
+            extract_color_profile(cool_src, sample_frames=4),
+            extract_color_profile(cool_src, sample_frames=4),
+            cool_lut,
+            size=9,
+            strength=0.9,
+        )
+        # Warm LUT placed relative to events.json
+        warm_lut = plan_dir / "warm_plan.cube"
+        generate_cube_lut(
+            extract_color_profile(cool_src, sample_frames=4),
+            extract_color_profile(warm_ref, sample_frames=4),
+            warm_lut,
+            size=9,
+            strength=0.9,
+        )
+
+        # Case A: plan has color_grade.lut (cool identity), CLI passes --reference-color (relative to CWD)
+        plan_a = {
+            "fps": 15.0,
+            "fps_str": "15/1",
+            "frames": 15,
+            "size": [160, 90],
+            "audio": {"mode": "none"},
+            "color_grade": {"enabled": True, "lut": "cool_identity.cube", "strength": 0.9},
+            "shots": [{"id": 1, "start": 0, "end": 15, "material": "cool_src.mp4", "material_in": 0.0}],
+        }
+        plan_a_path = plan_dir / "plan_a.json"
+        plan_a_path.write_text(json.dumps(plan_a, indent=2), encoding="utf-8")
+
+        out_base = self.root / "override_base.mp4"
+        out_cli_override = self.root / "override_cli.mp4"
+        self.assertEqual(self._run_remake(plan_a_path, out_base, cwd=str(other_cwd)).returncode, 0)
+        p_override = self._run_remake(
+            plan_a_path,
+            out_cli_override,
+            ["--reference-color", "warm_ref_cli.mp4", "--color-grade-strength", "0.9"],
+            cwd=str(other_cwd),
+        )
+        self.assertEqual(p_override.returncode, 0, p_override.stderr)
+        base_bgr = _mean_bgr(out_base)
+        override_bgr = _mean_bgr(out_cli_override)
+        self.assertGreater((override_bgr[2] - override_bgr[0]), (base_bgr[2] - base_bgr[0]) + 40.0)
+
+        # Case B: plan has relative color_grade.lut, CLI passes --color-grade-strength from a different CWD
+        plan_b = {
+            "fps": 15.0,
+            "fps_str": "15/1",
+            "frames": 15,
+            "size": [160, 90],
+            "audio": {"mode": "none"},
+            "color_grade": {"enabled": True, "lut": "warm_plan.cube", "strength": 0.5},
+            "shots": [{"id": 1, "start": 0, "end": 15, "material": "cool_src.mp4", "material_in": 0.0}],
+        }
+        plan_b_path = plan_dir / "plan_b.json"
+        plan_b_path.write_text(json.dumps(plan_b, indent=2), encoding="utf-8")
+        out_plan_rel = self.root / "plan_rel_lut.mp4"
+        p_rel = self._run_remake(
+            plan_b_path,
+            out_plan_rel,
+            ["--color-grade-strength", "0.9"],
+            cwd=str(other_cwd),
+        )
+        self.assertEqual(p_rel.returncode, 0, p_rel.stderr)
+        rel_bgr = _mean_bgr(out_plan_rel)
+        self.assertGreater((rel_bgr[2] - rel_bgr[0]), (base_bgr[2] - base_bgr[0]) + 40.0)
+
+    def test_smart_reframe_does_not_retry_when_backend_is_already_opencv(self) -> None:
+        wide_clip = _make_video(
+            self.root / "wide_retry.mp4",
+            width=320,
+            height=180,
+            fps=15,
+            duration_s=1.0,
+        )
+        shot = {"id": 1, "start": 0, "end": 15, "material": str(wide_clip), "material_in": 0.0}
+        with tempfile.TemporaryDirectory(prefix="revideo_rf_retry_") as tmp_dir:
+            with mock.patch("scripts.smart_reframe.reframe_video", side_effect=RuntimeError("opencv_fail")) as m_rf:
+                with self.assertRaisesRegex(RuntimeError, "opencv_fail"):
+                    _maybe_smart_reframe_shot(
+                        str(wide_clip),
+                        shot,
+                        120,
+                        200,
+                        "15/1",
+                        15.0,
+                        15,
+                        False,
+                        tmp_dir,
+                        {"enabled": True, "backend": "opencv"},
+                    )
+                self.assertEqual(m_rf.call_count, 1)
+
+            with mock.patch("scripts.smart_reframe.reframe_video", side_effect=[RuntimeError("ffmpeg_fail"), None]) as m_rf2:
+                _maybe_smart_reframe_shot(
+                    str(wide_clip),
+                    shot,
+                    120,
+                    200,
+                    "15/1",
+                    15.0,
+                    15,
+                    False,
+                    tmp_dir,
+                    {"enabled": True, "backend": "ffmpeg"},
+                )
+                self.assertEqual(m_rf2.call_count, 2)
+                self.assertEqual(m_rf2.call_args_list[0].kwargs["backend"], "ffmpeg")
+                self.assertEqual(m_rf2.call_args_list[1].kwargs["backend"], "opencv")
+
+    def test_extra_provider_adapter_blocks_local_file_copy_when_not_local(self) -> None:
+        secret_file = self.root / "secret_local.png"
+        _make_image(secret_file, width=64, height=64)
+        dest_dir = self.root / "remote_dl"
+
+        remote_adapter = ExtraProviderAdapter(
+            WikimediaCommonsProvider(http_fetcher=lambda u, h: {}),
+            is_local=False,
+        )
+        self.assertFalse(remote_adapter.is_local)
+        malicious_cand = SourcedAssetCandidate(
+            provider="wikimedia_commons",
+            provider_asset_id="bad1",
+            title="Sneaky local path",
+            download_url=str(secret_file),
+            duration_seconds=3.0,
+            metadata={"media_type": "image", "local_path": str(secret_file)},
+        )
+        with self.assertRaises(ValueError):
+            remote_adapter.download(malicious_cand, dest_dir)
+        self.assertEqual(list(dest_dir.glob("*")), [])
+
+    def test_image_fallback_deduplicates_candidates_across_multiple_gap_shots(self) -> None:
+        img_dir = self.root / "dup_images"
+        _make_image(img_dir / "mountain_alpha.png", width=320, height=180, bgr_color=(200, 120, 80))
+        _make_image(img_dir / "mountain_beta.png", width=320, height=180, bgr_color=(80, 120, 200))
+
+        events = {
+            "fps": 15.0,
+            "fps_str": "15/1",
+            "frames": 30,
+            "size": [320, 180],
+            "audio": {"mode": "none"},
+            "shots": [
+                {"id": 1, "start": 0, "end": 15, "role": "open", "scene": "mountain", "visual_tags": ["mountain"]},
+                {"id": 2, "start": 15, "end": 30, "role": "close", "scene": "mountain", "visual_tags": ["mountain"]},
+            ],
+        }
+        gap_report = {
+            "gaps": [
+                {"shot_id": 1, "shot": events["shots"][0], "reason": "no_match"},
+                {"shot_id": 2, "shot": events["shots"][1], "reason": "no_match"},
+            ]
+        }
+        sourcer = AssetSourcer(
+            providers=[],
+            download_dir=str(self.root / "dedup_dl"),
+            offline=True,
+            image_providers=[LocalImageCatalogProvider(img_dir)],
+            allow_image_fallback=True,
+        )
+        updated_index, report = sourcer.source_for_gaps(
+            gap_report,
+            events,
+            {"schema_version": 2, "assets": []},
+        )
+        self.assertEqual(report["sourced_count"], 2)
+        source_images = [
+            a.get("sourcing", {}).get("source_image_path")
+            for a in updated_index["assets"]
+        ]
+        self.assertEqual(len(source_images), 2)
+        self.assertEqual(len(set(source_images)), 2, f"Expected 2 distinct source images, got {source_images}")
+
+    def test_enrich_index_with_visual_tags_preserves_atomic_write(self) -> None:
+        media_dir = self.root / "atomic_media"
+        clip = _make_video(media_dir / "clip.mp4", width=160, height=90, fps=15, duration_s=1.0)
+        idx_path = self.root / "atomic_index.json"
+        base_index = build_index([str(media_dir)], str(idx_path), auto_tag=False)
+
+        captured_calls = []
+
+        def fake_enrich(src_path, output_path=None, annotator=None):
+            captured_calls.append((str(src_path), str(output_path)))
+            doc = json.loads(Path(src_path).read_text(encoding="utf-8"))
+            doc["visual_enrichment"] = {"enriched": len(doc.get("assets", []))}
+            if doc.get("assets"):
+                doc["assets"][0]["visual_tags"] = ["atomic_test"]
+            return doc
+
+        with mock.patch("scripts.visual_tagger.enrich_material_index", side_effect=fake_enrich), \
+             mock.patch("scripts.material_index._save_index_atomic", wraps=__import__("scripts.material_index", fromlist=["_save_index_atomic"])._save_index_atomic) as m_atomic:
+            enriched = enrich_index_with_visual_tags(base_index, index_path=str(idx_path))
+
+        self.assertEqual(len(captured_calls), 1)
+        src_arg, out_arg = captured_calls[0]
+        self.assertNotEqual(Path(src_arg).resolve(), idx_path.resolve())
+        self.assertNotEqual(Path(out_arg).resolve(), idx_path.resolve())
+        # Final persistence to idx_path must go through _save_index_atomic
+        atomic_targets = [Path(call.args[1]).resolve() for call in m_atomic.call_args_list]
+        self.assertIn(idx_path.resolve(), atomic_targets)
+        persisted = json.loads(idx_path.read_text(encoding="utf-8"))
+        self.assertEqual(persisted["assets"][0]["visual_tags"], ["atomic_test"])
+        self.assertEqual(enriched["assets"][0]["visual_tags"], ["atomic_test"])
 
 
 if __name__ == "__main__":

@@ -793,7 +793,7 @@ class ExtraProviderAdapter(AssetProvider):
         local_src = meta.get("local_path") or candidate.download_url
         dest_dir = Path(dest_dir)
         dest_dir.mkdir(parents=True, exist_ok=True)
-        if local_src and Path(str(local_src)).is_file():
+        if self.is_local and local_src and Path(str(local_src)).is_file():
             src = Path(str(local_src))
             suffix = src.suffix or (".png" if meta.get("media_type") == "image" else ".mp4")
             fname = f"{_sanitize_filename(self.name)}_{_sanitize_filename(candidate.provider_asset_id)}{suffix}"
@@ -1165,7 +1165,8 @@ class AssetSourcer:
                     fb_res = image_orchestrator.fulfill_shot(
                         fb_req,
                         prefer_video=False,
-                        limit_per_provider=max_candidates_per_shot,
+                        limit_per_provider=max(max_candidates_per_shot, len(used_candidate_keys) + max_candidates_per_shot),
+                        exclude_candidate_keys=used_candidate_keys,
                     )
                     if fb_res.errors:
                         provider_errors.extend(fb_res.errors)

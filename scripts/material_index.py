@@ -328,14 +328,14 @@ def enrich_index_with_visual_tags(
     except ImportError:
         from visual_tagger import enrich_material_index
 
-    if index_path:
-        _save_index_atomic(index, index_path)
-        return enrich_material_index(index_path, output_path=index_path, annotator=annotator)
-
     with tempfile.TemporaryDirectory(prefix="revideo_vtag_") as tmp_dir:
         tmp_idx = str(Path(tmp_dir) / "material_index.json")
         _save_index_atomic(index, tmp_idx)
-        return enrich_material_index(tmp_idx, output_path=tmp_idx, annotator=annotator)
+        enriched = enrich_material_index(tmp_idx, output_path=tmp_idx, annotator=annotator)
+
+    if index_path:
+        _save_index_atomic(enriched, index_path)
+    return enriched
 
 
 def build_index(

@@ -803,6 +803,7 @@ class ImageToClipFallbackOrchestrator:
         self,
         candidates: List[MediaCandidate],
         req: ShotRequirement,
+        exclude_keys: Optional[Sequence[Tuple[str, str]]] = None,
     ) -> Optional[MediaCandidate]:
         valid = [
             c
@@ -813,6 +814,11 @@ class ImageToClipFallbackOrchestrator:
         ]
         if not valid:
             return None
+        if exclude_keys:
+            excluded = set(exclude_keys)
+            unused = [c for c in valid if (c.provider, c.asset_id) not in excluded]
+            if unused:
+                valid = unused
         target_aspect = float(req.width) / float(req.height)
 
         def rank_key(item: Tuple[int, MediaCandidate]) -> Tuple[float, int, int]:
@@ -835,6 +841,7 @@ class ImageToClipFallbackOrchestrator:
         *,
         prefer_video: bool = True,
         limit_per_provider: int = 5,
+        exclude_candidate_keys: Optional[Sequence[Tuple[str, str]]] = None,
     ) -> FallbackClipResult:
         """Fulfill a shot requirement from providers, promoting still images when video is unavailable."""
         req = _normalize_shot_requirement(shot)
@@ -883,7 +890,11 @@ class ImageToClipFallbackOrchestrator:
                 )
             )
 
-        best_image = self._select_best_image(image_candidates, req)
+        best_image = self._select_best_image(
+            image_candidates,
+            req,
+            exclude_keys=exclude_candidate_keys,
+        )
         if best_image is None:
             return FallbackClipResult(
                 status="not_found",
